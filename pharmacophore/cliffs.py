@@ -1810,19 +1810,28 @@ class Cliffs:
         opa_slider = widgets.FloatSlider(
             value=init_opacity, min=0.15, max=0.95, step=0.05, description="Opacity:"
         )
-        cb_epos = widgets.Checkbox(value="ElecPos" in init_layers, description="ElecPos (Blue)", indent=False)
-        cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (OrangeRed)", indent=False)
-        cb_hfav = widgets.Checkbox(value="HydroFav" in init_layers, description="HydroFav (Green)", indent=False)
-        cb_sunf = widgets.Checkbox(value="StericUnfav" in init_layers, description="StericUnfav (Gold)", indent=False)
+        cb_layout = widgets.Layout(width="auto", margin="0 10px 0 0")
+        cb_epos = widgets.Checkbox(value="ElecPos" in init_layers, description="ElecPos (Blue)", indent=False, layout=cb_layout)
+        cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (OrangeRed)", indent=False, layout=cb_layout)
+        cb_hfav = widgets.Checkbox(value="HydroFav" in init_layers, description="HydroFav (Green)", indent=False, layout=cb_layout)
+        cb_sunf = widgets.Checkbox(value="StericUnfav" in init_layers, description="StericUnfav (Gold)", indent=False, layout=cb_layout)
         cb_con = widgets.Checkbox(
             value=any(l in init_layers for l in _CONSENSUS_LAYERS),
             description="Active Consensus",
             indent=False,
+            layout=cb_layout,
         )
         cb_exp = widgets.Checkbox(
             value=any(l in init_layers for l in _EXPLORED_LAYERS),
             description="Regions Explored",
             indent=False,
+            layout=cb_layout,
+        )
+        has_protein = self.protein_path is not None and self._pli is not None
+        cb_prot = (
+            widgets.Checkbox(value=True, description="Protein", indent=False, layout=cb_layout)
+            if has_protein
+            else None
         )
         out = widgets.Output()
 
@@ -1852,7 +1861,7 @@ class Cliffs:
             )
             viewer = py3Dmol.view(width=window[0], height=window[1])
             viewer.setBackgroundColor("white")
-            if scene["pdb_text"]:
+            if scene["pdb_text"] and (cb_prot is None or cb_prot.value):
                 viewer.addModel(scene["pdb_text"], "pdb")
                 viewer.setStyle({"model": 0}, {"cartoon": {"color": "#CBD5E1", "opacity": 0.55}})
                 for psel in scene["pocket_sels"]:
@@ -1867,7 +1876,7 @@ class Cliffs:
                         "isoval": layer["isoval"],
                         "color": layer["color"],
                         "opacity": layer["opacity"],
-                        "smoothness": 4,
+                        "smoothness": 1,
                     },
                 )
             viewer.zoomTo({"model": -1})
@@ -1875,14 +1884,18 @@ class Cliffs:
                 out.clear_output(wait=True)
                 viewer.show()
 
-        for ctrl in (mol_dd, mode_dd, iso_slider, opa_slider, cb_epos, cb_eneg, cb_hfav, cb_sunf, cb_con, cb_exp):
+        cb_list = [cb_epos, cb_eneg, cb_hfav, cb_sunf, cb_con, cb_exp]
+        if cb_prot is not None:
+            cb_list.append(cb_prot)
+
+        for ctrl in (mol_dd, mode_dd, iso_slider, opa_slider, *cb_list):
             ctrl.observe(_render, names="value")
 
         controls = widgets.VBox(
             [
-                widgets.HBox([mol_dd, mode_dd]),
-                widgets.HBox([iso_slider, opa_slider]),
-                widgets.HBox([cb_epos, cb_eneg, cb_hfav, cb_sunf, cb_con, cb_exp]),
+                widgets.HBox([mol_dd, mode_dd], layout=widgets.Layout(flex_flow="row wrap")),
+                widgets.HBox([iso_slider, opa_slider], layout=widgets.Layout(flex_flow="row wrap")),
+                widgets.HBox(cb_list, layout=widgets.Layout(flex_flow="row wrap")),
             ]
         )
         display(controls, out)
@@ -1989,6 +2002,7 @@ class Cliffs:
             <label><input type="checkbox" class="lyr" value="StericUnfav" {"checked" if "StericUnfav" in init_layers else ""}> <span style="color:{hex_map['StericUnfav']}">&#9632;</span> StericUnfav</label>
             <label><input type="checkbox" id="cbCon" {"checked" if any(l in init_layers for l in _CONSENSUS_LAYERS) else ""}> Active Consensus</label>
             <label><input type="checkbox" id="cbExp" {"checked" if any(l in init_layers for l in _EXPLORED_LAYERS) else ""}> Regions Explored</label>
+            {('<label><input type="checkbox" id="cbProt" checked> Protein</label>' if pdb_text is not None else '')}
           </div>
         </div>
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative;border:1px solid #e2e8f0"></div>
@@ -2049,7 +2063,8 @@ class Cliffs:
           document.getElementById("isoVal").textContent = iso.toFixed(2);
           document.getElementById("opaVal").textContent = opa.toFixed(2);
           viewer.removeAllModels(); viewer.removeAllShapes(); viewer.removeAllSurfaces(); viewer.removeAllLabels();
-          if (PROTEIN) {{
+          const cbProt = document.getElementById("cbProt");
+          if (PROTEIN && (!cbProt || cbProt.checked)) {{
             viewer.addModel(PROTEIN, "pdb");
             viewer.setStyle({{model: 0}}, {{cartoon: {{color: "#CBD5E1", opacity: 0.55}}}});
             POCKET_SELS.forEach(s => viewer.addStyle(s, {{line: {{colorscheme: "grayCarbon", linewidth: 1.8}}}}));
@@ -2066,7 +2081,7 @@ class Cliffs:
             const packed = (mode === "molecule" && MOLS[idx].cliffs[lname]) ? MOLS[idx].cliffs[lname] : SERIES[lname];
             if (!packed || packed.vmax <= iso) return;
             const dx = unpackToDX(packed);
-            viewer.addVolumetricData(dx, "dx", {{isoval: iso, color: COLORS[lname] || "{FIELD_HEX_COLORS['ElecPos']}", opacity: opa, smoothness: 4}});
+            viewer.addVolumetricData(dx, "dx", {{isoval: iso, color: COLORS[lname] || "{FIELD_HEX_COLORS['ElecPos']}", opacity: opa, smoothness: 1}});
           }});
           if (recenter) viewer.zoomTo({{model: -1}});
           viewer.render();
@@ -2093,8 +2108,8 @@ class Cliffs:
           document.body.appendChild(a); a.click(); a.remove();
         }}
 
-        [molSel, modeSel, isoEl, opaEl, document.getElementById("cbCon"), document.getElementById("cbExp")].forEach(
-          el => el.addEventListener("change", () => render(false))
+        [molSel, modeSel, isoEl, opaEl, document.getElementById("cbCon"), document.getElementById("cbExp"), document.getElementById("cbProt")].forEach(
+          el => el && el.addEventListener("change", () => render(false))
         );
         document.querySelectorAll(".lyr").forEach(el => el.addEventListener("change", () => render(false)));
         document.querySelectorAll("[data-pan]").forEach(b => b.onclick = () => {{
