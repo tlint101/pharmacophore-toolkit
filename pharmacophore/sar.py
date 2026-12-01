@@ -1,16 +1,26 @@
+import io
 import json
+import math
 import os
+import re
 import pandas as pd
 import numpy as np
 import py3Dmol
+from PIL import Image
 from rdkit import Chem, DataStructs
-from rdkit.Chem import Draw, rdFMCS, AllChem, rdFingerprintGenerator, MACCSkeys
+from rdkit.Chem import Draw, rdDepictor, rdFMCS, AllChem, rdFingerprintGenerator, MACCSkeys
 from rdkit.Chem.Crippen import MolLogP
+from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Avalon import pyAvalonTools
 import matplotlib.colors as mcolors
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from typing import Optional, Union
 
 from pharmacophore.constants import is_hbond_acceptor_nitrogen, resolve_pml_output_paths
+
+_CONCENTRATION_UNITS = frozenset({"nM", "uM", "µM", "mM"})
 
 
 def _cliff_atom_roles(atom: Chem.Atom) -> tuple[bool, bool]:
@@ -23,9 +33,21 @@ def _cliff_atom_roles(atom: Chem.Atom) -> tuple[bool, bool]:
     return donor, acceptor
 
 
+def _resolve_name_col(data: pd.DataFrame, name_col: Optional[str] = None) -> Optional[str]:
+    """Return the compound-identifier column name in ``data``, or ``None`` if unavailable."""
+    if name_col is not None:
+        if name_col not in data.columns:
+            raise KeyError(f"Column {name_col!r} not found in data (available: {list(data.columns)}).")
+        return name_col
+    for candidate in ("name", "chembl_id", "mol_name", "compound", "id"):
+        if candidate in data.columns:
+            return candidate
+    return None
+
+
 class SAR:
     def __init__(self, data: pd.DataFrame, smi_col: str = "smiles", act_col: str = "activity", units: str = "nM",
-                 type: str = "jupyter"):
+                 type: str = "jupyter", name_col: Optional[str] = None):
         """
         Shared functions for the SAR() class.
         :param data: pd.DataFrame
@@ -35,9 +57,13 @@ class SAR:
         :param act_col: str
             Column name containing the activity values.
         :param units: str
-            Units of the activity values. Accepts 'nM', 'uM' or 'mM'.
+            Units of the activity values. Accepts 'nM', 'uM'/'µM', 'mM', '%', or a higher-is-better scale
+            ('pIC50', 'pKi', 'pEC50', 'pKd', 'raw').
         :param type: str
             Set the output for Jupyter or Marimo notebooks. Defaults to Jupyter.
+        :param name_col: Optional[str]
+            Optional column name containing compound identifiers. Auto-detects 'name', 'chembl_id',
+            'mol_name', 'compound', or 'id' when omitted.
         """
         # check type
         if type.lower() not in ("jupyter", "marimo"):
@@ -47,20 +73,22 @@ class SAR:
         self.atom_difference = None
         self.mols: Optional[list[Chem.Mol]] = None
         self._mcs_mol: Optional[Chem.Mol] = None
+        self.sali_df: Optional[pd.DataFrame] = None
+        self._sali_metric: Optional[str] = None
         self.smi_col = smi_col
         self.act_col = act_col
+        self.units = units
+        self.name_col = _resolve_name_col(data, name_col)
 
-        # check if act_col is type float
-        if data[act_col].dtype == 'float':
-            # print(f"Column '{act_col}' is type float")  # for debugging
-            pass
+        # coerce activity column to float
+        if pd.api.types.is_numeric_dtype(data[act_col]):
+            data[act_col] = data[act_col].astype(float)
         else:
-            # print(f"Converting column '{act_col}' to type float")  # for debugging
-            data[act_col] = data[act_col].str.replace(',', '').astype(float)
+            data[act_col] = data[act_col].astype(str).str.replace(',', '', regex=False).astype(float)
 
         # calculate and add pIC50 and append to data
         act_list = data[act_col].tolist()
-        pIC = _calculate_pic50(act_list, units)
+        pIC = _to_pscale(act_list, units)
         data['pIC50'] = pIC
         self.data = data
 
@@ -104,9 +132,16 @@ class SAR:
 
         return self.data
 
-    def get_sali(self, smi_col: Optional[list] = None, bits: int = 1024, radius: int = 2, type: str = 'morgan'):
+    def get_sali(
+        self,
+        smi_col: Optional[list] = None,
+        bits: int = 1024,
+        radius: int = 2,
+        type: str = 'morgan',
+        assay: str = 'ic50',
+    ):
         """
-        Calculate the Structure-Activity Landscape Index (SALI) between a pair of molecules.
+        Calculate the Structure-Activity Landscape Index (SALI) between every pair of molecules.
         :param smi_col: Optional[list]
             Designate the smiles cols.
         :param bits: int
@@ -116,6 +151,11 @@ class SAR:
         :param type: str
             Available fingerprint type: 'morgan' (default), 'featmorgan', 'rdkit', 'atompair', 'torsion', 'maccs',
             'pattern', 'layered' or 'avalon'.
+        :param assay: str
+            Assay type used to name the potency columns (e.g. ``'ic50'``, ``'ki'``, ``'ec50'``, ``'kd'``,
+            ``'ac50'``, ``'gi50'``, ``'kb'``, or ``'%'``). Defaults to ``'ic50'`` (producing ``pIC50_1`` and
+            ``pIC50_2``; when ``SAR`` was initialized with a named potency scale like ``units='pKi'`` or ``'%'``
+            and ``assay`` is left at its default, that scale is preserved automatically).
         :return: pd.DataFrame
         """
         if smi_col is None:
@@ -130,29 +170,48 @@ class SAR:
         data['fp'] = [_calculate_fingerprint(x, fp_type=type, radius=radius, fpSize=bits) for x in mol_list]
         fp_list = data['fp'].tolist()
 
+        if self.name_col is not None and self.name_col in data.columns:
+            mol_names = [str(v) for v in data[self.name_col].tolist()]
+        elif 'name' in data.columns:
+            mol_names = [str(v) for v in data['name'].tolist()]
+        else:
+            mol_names = [f"Mol_{k}" for k in range(len(data))]
+
+        col_prefix, metric = _resolve_assay_metric(assay=assay, units=self.units)
+
         sal_list = []
         for i, fp in enumerate(data.fp):
             sim_list = DataStructs.BulkTanimotoSimilarity(fp, fp_list)
             for j in range(0, i):
-                # get mol name
-                mol_name_1 = data.name.iloc[i]
-                mol_name_2 = data.name.iloc[j]
-
                 if pIC50_list[i] >= pIC50_list[j]:
-                    mol_name_1, mol_name_2 = mol_name_1, mol_name_2
+                    hi, lo = i, j
                 else:
-                    mol_name_1, mol_name_2 = mol_name_1, mol_name_2
+                    hi, lo = j, i
 
-                delta = abs(pIC50_list[i] - pIC50_list[j])
+                delta = abs(pIC50_list[hi] - pIC50_list[lo])
                 sim = sim_list[j]
                 sal_list.append(
-                    [mol_name_1, mol_name_2, sim, delta / (1 - sim + 0.001), smi_list[i], smi_list[j], pIC50_list[i],
-                     pIC50_list[j]])
+                    [mol_names[hi], mol_names[lo], sim, delta / (1 - sim + 0.001), smi_list[hi], smi_list[lo],
+                     pIC50_list[hi], pIC50_list[lo]])
 
-        sal_df = pd.DataFrame(sal_list,
-                              columns=["mol_1", "mol_2", "tanimoto", "SALI", "smiles_1", "smiles_2", "pIC50_1",
-                                       "pIC50_2"])
+        sal_df = pd.DataFrame(
+            sal_list,
+            columns=[
+                "mol_1",
+                "mol_2",
+                "tanimoto",
+                "SALI",
+                "smiles_1",
+                "smiles_2",
+                f"{col_prefix}_1",
+                f"{col_prefix}_2",
+            ],
+        )
+        if not sal_df.empty:
+            sal_df = sal_df.sort_values("SALI", ascending=False).reset_index(drop=True)
 
+        self.sali_df = sal_df
+        self._sali_metric = metric
         return sal_df
 
     def highlight_cliffs(self, smi_list: Optional[list] = None, ncols: int = 2, subsize: tuple = (400, 400),
@@ -231,10 +290,11 @@ class SAR:
         self.atom_difference = atom_difference
 
         if legend is None:
-            try:
-                legend = self.data['name'].tolist()
-            except Exception as e:
-                raise Exception(f"{e}\nCannot find 'name' column. No legend set!")
+            id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else "name"
+            if id_col in self.data.columns:
+                legend = [str(v) for v in self.data[id_col].tolist()]
+            else:
+                raise KeyError("Cannot find 'name' (or configured name_col) column. No legend set!")
 
         if highlight_color is None:
             highlight_colors = None
@@ -349,10 +409,11 @@ class SAR:
                 return ["" if n is None else str(n) for n in mol_names]
             raise TypeError("mol_names must be a string or a sequence of strings.")
 
-        has_name_col = "name" in self.data.columns
+        id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else "name"
+        has_name_col = id_col in self.data.columns
         smi_to_name: dict[str, str] = {}
         if has_name_col and self.smi_col in self.data.columns:
-            for smi_val, name_val in zip(self.data[self.smi_col].tolist(), self.data["name"].tolist()):
+            for smi_val, name_val in zip(self.data[self.smi_col].tolist(), self.data[id_col].tolist()):
                 ref_mol = Chem.MolFromSmiles(str(smi_val)) if smi_val is not None else None
                 if ref_mol is not None and pd.notna(name_val):
                     can_smi = Chem.MolToSmiles(ref_mol, canonical=True)
@@ -367,7 +428,7 @@ class SAR:
                 resolved.append(prop_name)
                 continue
             if has_name_col and len(mol_list) == len(self.data):
-                row_name = self.data["name"].iloc[i]
+                row_name = self.data[id_col].iloc[i]
                 if pd.notna(row_name) and str(row_name).strip():
                     resolved.append(str(row_name).strip())
                     continue
@@ -576,9 +637,6 @@ class SAR:
 
         viewer = py3Dmol.view(width=self.window[0], height=self.window[1])
         viewer.setBackgroundColor("white")
-        viewer.addModel(mol_block, "mol")
-        viewer.setStyle({'stick': {'radius': 0.15, 'colorscheme': 'grayCarbon'}})
-        viewer.zoomTo()
 
         # set protein
         if self.protein_path:
@@ -589,8 +647,8 @@ class SAR:
             viewer.setStyle({'model': -1}, {'cartoon': {'color': 'lightgray', 'opacity': 0.6},
                                             'line': {'color': 'lightgray', 'opacity': 0.3}})
 
-        # set ligand
-        viewer.addModel(Chem.MolToPDBBlock(mol), "mol")
+        # set ligand once
+        viewer.addModel(mol_block, "mol")
         viewer.setStyle({'model': -1}, {'stick': {'radius': 0.15, 'colorscheme': 'grayCarbon'}})
 
         spheres, atoms = self._cliff_shapes(mol, mol_idx=index)
@@ -603,6 +661,7 @@ class SAR:
                 'sphere': {'color': atom['color'], 'opacity': atom['opacity'], 'radius': atom['radius']}
             })
 
+        viewer.zoomTo({'model': -1})
         viewer.show()
 
     def _marimo_cliffs(self, prefix):
@@ -667,19 +726,17 @@ class SAR:
         function render(i) {{
           const d = DATA[i];
           viewer.removeAllModels(); viewer.removeAllShapes(); viewer.removeAllLabels();
-          viewer.addModel(d.mol, "mol");
-          viewer.setStyle({{stick: {{radius: 0.15, colorscheme: "grayCarbon"}}}});
-          viewer.zoomTo();
           if (PROTEIN) {{
             viewer.addModel(PROTEIN, "pdb");
             viewer.setStyle({{model: -1}}, {{cartoon: {{color: "lightgray", opacity: 0.6}},
                                             line: {{color: "lightgray", opacity: 0.3}}}});
           }}
-          viewer.addModel(d.pdb, "mol");
+          viewer.addModel(d.mol, "mol");
           viewer.setStyle({{model: -1}}, {{stick: {{radius: 0.15, colorscheme: "grayCarbon"}}}});
           d.spheres.forEach(s => viewer.addSphere(s));
           d.atoms.forEach(a => viewer.addStyle({{model: -1, index: a.index}},
             {{sphere: {{color: a.color, opacity: a.opacity, radius: a.radius}}}}));
+          viewer.zoomTo({{model: -1}});
           viewer.render();
         }}
 
@@ -715,6 +772,620 @@ class SAR:
         </script>"""
 
         return mo.iframe(html, height=f"{height + 110}px")
+
+    def cliff_wheel(
+        self,
+        mol: Union[int, str] = 0,
+        sali_df: Optional[pd.DataFrame] = None,
+        top_n: int = 10,
+        highlight_diff: bool = True,
+        gain_color: str = "#5A9BD0",
+        loss_color: str = "#D96B62",
+        title: Optional[str] = "Activity Cliff",
+        figsize: tuple[float, float] = (8.0, 6.9),
+        dpi: int = 300,
+        savefig: Optional[Union[str, os.PathLike]] = None,
+        show: bool = True,
+    ):
+        """
+        Render a 2D radial activity-cliff neighborhood wheel around a focus compound directly
+        from the pairwise SALI table computed by :meth:`get_sali`.
+        :param mol: Union[int, str]
+            0-based row index or compound name string identifying the central focus molecule.
+        :param sali_df: Optional[pd.DataFrame]
+            Optional SALI DataFrame returned by :meth:`get_sali`. When omitted, reuses the cached
+            result from the most recent :meth:`get_sali` call (running ``get_sali()`` once if needed).
+        :param top_n: int
+            Maximum number of highest-SALI neighbors shown around the ring. Defaults to 10.
+        :param highlight_diff: bool
+            Highlight atoms differing from the focus molecule MCS on outer neighbor structures using
+            soft tints matching ``gain_color`` (potency gain) and ``loss_color`` (potency loss).
+        :param gain_color: str
+            Color for potency-gain (``+``) wedges, colorbar end, and matching neighbor atom highlights.
+            Accepts any Matplotlib color name or hex code. Defaults to ``'#5A9BD0'`` (steel blue).
+        :param loss_color: str
+            Color for potency-loss (``−``) wedges, colorbar end, and matching neighbor atom highlights.
+            Accepts any Matplotlib color name or hex code. Defaults to ``'#D96B62'`` (coral-crimson).
+        :param title: Optional[str]
+            Figure title displayed above the wheel. Defaults to ``'Activity Cliff'``. Pass ``None`` or
+            ``''`` to omit the title.
+        :param figsize: tuple[float, float]
+            Matplotlib figure size in inches. Defaults to ``(8.0, 6.9)``.
+        :param dpi: int
+            Output resolution in dots per inch when saving raster formats. Defaults to 300.
+        :param savefig: Optional[Union[str, os.PathLike]]
+            Optional file path (``.png``, ``.svg``, etc.) to save the rendered wheel.
+        :param show: bool
+            Display the figure inline when True; return the Matplotlib ``Figure`` when False.
+        :return: Optional[matplotlib.figure.Figure]
+            Returns the ``Figure`` when ``show=False``, otherwise ``None``.
+        """
+        table = sali_df if sali_df is not None else self.sali_df
+        if table is None:
+            table = self.get_sali()
+        if table.empty:
+            raise ValueError("SALI table is empty; at least 2 molecules are required for cliff_wheel().")
+
+        # Resolve potency columns (e.g. pKi_1/pKi_2, pIC50_1/pIC50_2, activity_1/activity_2)
+        col_1, col_2 = _find_sali_potency_cols(table)
+        col_prefix = col_1[:-2]
+        matched_metric = _match_assay_metric(col_prefix)
+        if matched_metric is not None:
+            potency_metric = matched_metric
+        elif sali_df is None and self._sali_metric is not None:
+            potency_metric = self._sali_metric
+        else:
+            potency_metric = _infer_potency_metric(self.units, self.act_col, self.data)
+
+        # Resolve focus compound name from integer row index or string name
+        id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else (
+            "name" if "name" in self.data.columns else None
+        )
+        if isinstance(mol, (int, np.integer)):
+            idx = int(mol)
+            if not (0 <= idx < len(self.data)):
+                raise IndexError(f"mol index {idx} out of range for {len(self.data)} molecules.")
+            focus_query = str(self.data[id_col].iloc[idx]) if id_col is not None else f"Mol_{idx}"
+        elif isinstance(mol, str):
+            focus_query = mol
+        else:
+            raise TypeError("mol must be a 0-based integer index or compound name string.")
+
+        return _render_cliff_wheel_from_sali(
+            sali_df=table,
+            focus_name=focus_query,
+            col_1=col_1,
+            col_2=col_2,
+            potency_metric=potency_metric,
+            top_n=top_n,
+            highlight_diff=highlight_diff,
+            gain_color=gain_color,
+            loss_color=loss_color,
+            title=title,
+            figsize=figsize,
+            dpi=dpi,
+            savefig=savefig,
+            show=show,
+        )
+
+
+def _resolve_assay_metric(assay: Optional[str], units: str = "nM") -> tuple[str, str]:
+    """
+    Resolve ``(column_prefix, canonical_metric)`` for :meth:`SAR.get_sali` and :meth:`SAR.cliff_wheel`.
+
+    When ``assay`` is left at its default ``'ic50'`` and ``units`` already names a specific potency
+    scale (such as ``'pKi'``, ``'pEC50'``, ``'pKd'``, or ``'%'``), that unit scale is preserved.
+    """
+    assay_clean = "ic50" if assay is None else str(assay).strip()
+    unit_metric = _match_assay_metric(units)
+
+    if assay_clean.lower() in ("ic50", "pic50") and unit_metric is not None and unit_metric != "pIC50":
+        metric = unit_metric
+    else:
+        matched = _match_assay_metric(assay_clean)
+        metric = matched if matched is not None else (assay_clean or "pIC50")
+
+    col_prefix = "activity" if metric == "%" else metric
+    return col_prefix, metric
+
+
+def _find_sali_potency_cols(sali_df: pd.DataFrame) -> tuple[str, str]:
+    """Identify the ``(<metric>_1, <metric>_2)`` potency columns in a SALI DataFrame."""
+    skip = {"mol_1", "smiles_1"}
+    cols_set = set(sali_df.columns)
+    for col in sali_df.columns:
+        if col.endswith("_1") and col not in skip:
+            pair = f"{col[:-2]}_2"
+            if pair in cols_set:
+                return col, pair
+    raise KeyError(
+        f"Could not find potency columns (e.g. 'pIC50_1'/'pIC50_2' or 'pKi_1'/'pKi_2') in sali_df "
+        f"(columns: {list(sali_df.columns)})."
+    )
+
+
+_ASSAY_METRIC_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"p?ic\s*50", "pIC50"),
+    (r"p?ec\s*50", "pEC50"),
+    (r"p?ac\s*50", "pAC50"),
+    (r"p?gi\s*50", "pGI50"),
+    (r"(?:^|[^a-z0-9])p?ki(?:$|[^a-z0-9])", "pKi"),
+    (r"(?:^|[^a-z0-9])p?kd(?:$|[^a-z0-9])", "pKd"),
+    (r"(?:^|[^a-z0-9])p?kb(?:$|[^a-z0-9])", "pKb"),
+)
+
+
+def _match_assay_metric(text: Optional[str]) -> Optional[str]:
+    """Match a standard pharmacological potency metric token from a unit, column, or assay label."""
+    if text is None:
+        return None
+    cleaned = str(text).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("%", "pct", "percent"):
+        return "%"
+    for pattern, canonical in _ASSAY_METRIC_PATTERNS:
+        if re.search(pattern, cleaned):
+            return canonical
+    return None
+
+
+def _infer_potency_metric(
+    units: str,
+    act_col: str = "activity",
+    data: Optional[pd.DataFrame] = None,
+) -> str:
+    """Infer the displayed potency metric (e.g. 'pKi', 'pIC50', 'pEC50', 'pKd', '%') from SAR inputs."""
+    from_units = _match_assay_metric(units)
+    if from_units is not None:
+        return from_units
+
+    from_col = _match_assay_metric(act_col)
+    if from_col is not None:
+        return from_col
+
+    if data is not None:
+        for meta_col in ("assay_type", "standard_type", "activity_type"):
+            if meta_col in data.columns:
+                vals = [v for v in data[meta_col].dropna().astype(str).str.strip().unique().tolist() if v]
+                if len(vals) == 1:
+                    from_meta = _match_assay_metric(vals[0])
+                    if from_meta is not None:
+                        return from_meta
+
+    if str(units).strip() in _CONCENTRATION_UNITS:
+        return "pIC50"
+    return str(act_col).strip() if act_col else "Activity"
+
+
+def _format_potency_label(metric: str, bold: bool = False) -> str:
+    """Format standard potency metrics with publication typography via Matplotlib mathtext."""
+    bold_map = {
+        "pIC50": r"$\mathbf{pIC}_{\mathbf{50}}$",
+        "pEC50": r"$\mathbf{pEC}_{\mathbf{50}}$",
+        "pAC50": r"$\mathbf{pAC}_{\mathbf{50}}$",
+        "pGI50": r"$\mathbf{pGI}_{\mathbf{50}}$",
+        "pKi": r"$\mathbf{p}\mathbfit{K}_{\mathbfit{i}}$",
+        "pKd": r"$\mathbf{p}\mathbfit{K}_{\mathbfit{d}}$",
+        "pKb": r"$\mathbf{p}\mathbfit{K}_{\mathbfit{b}}$",
+        "%": "%",
+    }
+    regular_map = {
+        "pIC50": r"$\mathrm{pIC}_{50}$",
+        "pEC50": r"$\mathrm{pEC}_{50}$",
+        "pAC50": r"$\mathrm{pAC}_{50}$",
+        "pGI50": r"$\mathrm{pGI}_{50}$",
+        "pKi": r"$\mathrm{p}\mathit{K}_{\mathit{i}}$",
+        "pKd": r"$\mathrm{p}\mathit{K}_{\mathit{d}}$",
+        "pKb": r"$\mathrm{p}\mathit{K}_{\mathit{b}}$",
+        "%": "%",
+    }
+    table = bold_map if bold else regular_map
+    return table.get(metric, metric)
+
+
+def _draw_mol_rgba(
+    mol: Chem.Mol,
+    size: tuple[int, int] = (420, 320),
+    highlight_atoms: Optional[list[int]] = None,
+    highlight_color: tuple[float, float, float] = (0.65, 0.35, 0.85),
+    highlight_radius: float = 0.46,
+) -> np.ndarray:
+    """Render an RDKit 2D molecule as an RGBA numpy array with a transparent background."""
+    drawer = rdMolDraw2D.MolDraw2DCairo(size[0], size[1])
+    opts = drawer.drawOptions()
+    opts.padding = 0.10
+    opts.bondLineWidth = 2.4
+    opts.highlightRadius = highlight_radius
+    opts.setBackgroundColour((1.0, 1.0, 1.0, 0.0))
+
+    if highlight_atoms:
+        atom_colors = {int(idx): highlight_color for idx in highlight_atoms}
+        h_bonds = []
+        h_set = set(highlight_atoms)
+        for bond in mol.GetBonds():
+            if bond.GetBeginAtomIdx() in h_set and bond.GetEndAtomIdx() in h_set:
+                h_bonds.append(bond.GetIdx())
+        bond_colors = {int(b): highlight_color for b in h_bonds}
+        drawer.DrawMolecule(
+            mol,
+            highlightAtoms=list(highlight_atoms),
+            highlightAtomColors=atom_colors,
+            highlightBonds=h_bonds,
+            highlightBondColors=bond_colors,
+        )
+    else:
+        drawer.DrawMolecule(mol)
+
+    drawer.FinishDrawing()
+    png_bytes = drawer.GetDrawingText()
+    img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    arr = np.asarray(img, dtype=np.uint8).copy()
+    near_white = (arr[:, :, 0] > 248) & (arr[:, :, 1] > 248) & (arr[:, :, 2] > 248)
+    arr[near_white, 3] = 0
+    return arr
+
+
+def _blend_rgb(
+    c1: tuple[float, float, float],
+    c2: tuple[float, float, float],
+    weight_c1: float,
+) -> tuple[float, float, float]:
+    """Linearly blend two RGB tuples (weight_c1 in [0, 1])."""
+    w = float(weight_c1)
+    return (
+        w * c1[0] + (1.0 - w) * c2[0],
+        w * c1[1] + (1.0 - w) * c2[1],
+        w * c1[2] + (1.0 - w) * c2[2],
+    )
+
+
+def _mathtext_rc_for_active_font() -> dict:
+    """
+    Respect global ``plt.rcParams`` font settings and automatically sync Matplotlib mathtext
+    (for stylized ``pKi`` / ``pIC50`` labels) when the user selects a custom global font family.
+    """
+    if plt.rcParams.get("mathtext.fontset") != "dejavusans":
+        return {}
+    fam = plt.rcParams.get("font.family", ["sans-serif"])
+    primary = fam[0] if isinstance(fam, (list, tuple)) and fam else str(fam)
+    low = str(primary).strip().lower()
+    if low in ("", "sans-serif", "dejavu sans"):
+        return {}
+    if low in ("serif", "times", "times new roman"):
+        return {"mathtext.fontset": "stix"}
+    return {
+        "mathtext.fontset": "custom",
+        "mathtext.rm": primary,
+        "mathtext.it": f"{primary}:italic",
+        "mathtext.bf": f"{primary}:bold",
+        "mathtext.bfit": f"{primary}:italic:bold",
+        "mathtext.sf": primary,
+        "mathtext.tt": primary,
+        "mathtext.cal": primary,
+    }
+
+
+def _render_cliff_wheel_from_sali(
+    sali_df: pd.DataFrame,
+    focus_name: str,
+    col_1: str,
+    col_2: str,
+    potency_metric: str = "pIC50",
+    top_n: int = 10,
+    highlight_diff: bool = True,
+    gain_color: str = "#5A9BD0",
+    loss_color: str = "#D96B62",
+    title: Optional[str] = "Activity Cliff",
+    figsize: tuple[float, float] = (8.0, 6.9),
+    dpi: int = 300,
+    savefig: Optional[Union[str, os.PathLike]] = None,
+    show: bool = True,
+):
+    """Render a 2D radial SALI activity-cliff wheel directly from a pairwise ``sali_df``."""
+    if top_n < 1:
+        raise ValueError("top_n must be >= 1.")
+
+    required = {"mol_1", "mol_2", "tanimoto", "SALI", "smiles_1", "smiles_2", col_1, col_2}
+    missing = required - set(sali_df.columns)
+    if missing:
+        raise KeyError(f"sali_df is missing required columns: {sorted(missing)}")
+
+    m1_series = sali_df["mol_1"].astype(str)
+    m2_series = sali_df["mol_2"].astype(str)
+    available = list(dict.fromkeys(m1_series.tolist() + m2_series.tolist()))
+
+    # Match focus name (exact, then case-insensitive)
+    if focus_name in available:
+        resolved_focus = focus_name
+    else:
+        ci_matches = [nm for nm in available if nm.lower() == focus_name.strip().lower()]
+        if not ci_matches:
+            raise ValueError(f"Focus compound {focus_name!r} not found in sali_df. Available: {available}")
+        resolved_focus = ci_matches[0]
+
+    mask1 = m1_series == resolved_focus
+    mask2 = m2_series == resolved_focus
+    sub = sali_df[mask1 | mask2]
+    if sub.empty:
+        raise ValueError(f"No neighbor pairs found for focus compound {resolved_focus!r} in sali_df.")
+
+    focus_smi: Optional[str] = None
+    focus_act: Optional[float] = None
+    neighbors = []
+    for _, row in sub.iterrows():
+        if str(row["mol_1"]) == resolved_focus:
+            f_smi, f_act = str(row["smiles_1"]), float(row[col_1])
+            n_name, n_smi, n_act = str(row["mol_2"]), str(row["smiles_2"]), float(row[col_2])
+        else:
+            f_smi, f_act = str(row["smiles_2"]), float(row[col_2])
+            n_name, n_smi, n_act = str(row["mol_1"]), str(row["smiles_1"]), float(row[col_1])
+
+        if focus_smi is None:
+            focus_smi = f_smi
+            focus_act = f_act
+
+        sim = float(row["tanimoto"])
+        sali_mag = abs(float(row["SALI"]))
+        delta = n_act - f_act
+        if abs(delta) <= 1e-12:
+            signed_sali = 0.0
+        else:
+            signed_sali = sali_mag if delta > 0 else -sali_mag
+        neighbors.append((sali_mag, signed_sali, delta, sim, n_name, n_smi))
+
+    neighbors.sort(key=lambda item: item[0], reverse=True)
+    selected = neighbors[: min(int(top_n), len(neighbors))]
+    k = len(selected)
+
+    focus_raw = Chem.MolFromSmiles(focus_smi)
+    if focus_raw is None:
+        raise ValueError(f"Could not parse SMILES for focus compound {resolved_focus!r}: {focus_smi!r}")
+    focus_mol = Chem.RemoveHs(focus_raw)
+    rdDepictor.Compute2DCoords(focus_mol)
+
+    try:
+        gain_rgb = mcolors.to_rgb(gain_color)
+    except ValueError as exc:
+        raise ValueError(f"Invalid gain_color={gain_color!r}: must be a valid Matplotlib color.") from exc
+    try:
+        loss_rgb = mcolors.to_rgb(loss_color)
+    except ValueError as exc:
+        raise ValueError(f"Invalid loss_color={loss_color!r}: must be a valid Matplotlib color.") from exc
+
+    center_rgb = mcolors.to_rgb("#F8FAFC")
+    white_rgb = (1.0, 1.0, 1.0)
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        "cliff_div",
+        [
+            loss_rgb,
+            _blend_rgb(loss_rgb, center_rgb, 0.62),
+            _blend_rgb(loss_rgb, center_rgb, 0.28),
+            center_rgb,
+            _blend_rgb(gain_rgb, center_rgb, 0.28),
+            _blend_rgb(gain_rgb, center_rgb, 0.62),
+            gain_rgb,
+        ],
+    )
+    gain_hl_rgb = _blend_rgb(gain_rgb, white_rgb, 0.62)
+    loss_hl_rgb = _blend_rgb(loss_rgb, white_rgb, 0.62)
+    neutral_hl_rgb = (0.80, 0.84, 0.88)
+
+    def _label_rgb(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        return tuple(c * 0.75 for c in rgb) if lum > 0.45 else rgb
+
+    gain_lbl_rgb = _label_rgb(gain_rgb)
+    loss_lbl_rgb = _label_rgb(loss_rgb)
+    max_abs = max((abs(item[1]) for item in selected), default=1.0)
+    if max_abs < 1e-6:
+        max_abs = 1.0
+    norm = mcolors.TwoSlopeNorm(vmin=-max_abs, vcenter=0.0, vmax=max_abs)
+
+    metric = potency_metric
+    data_w, data_h = 3.68, 3.64  # xlim [-1.84, 1.84], ylim [-1.90, 1.74]
+    ax_w_in = 0.79 * float(figsize[0])
+    ax_h_in = 0.88 * float(figsize[1])
+    in_per_data = min(ax_w_in / data_w, ax_h_in / data_h)
+    scale = min(ax_w_in / 9.085, ax_h_in / 8.80)
+
+    with plt.rc_context(_mathtext_rc_for_active_font()):
+        fig = plt.figure(figsize=figsize, dpi=150, facecolor="white")
+        ax = fig.add_axes([0.02, 0.03, 0.79, 0.88])
+        ax.set_aspect("equal")
+        ax.set_xlim(-1.84, 1.84)
+        ax.set_ylim(-1.90, 1.74)
+        ax.axis("off")
+
+        center_bg = mpatches.Circle((0.0, 0.0), 0.46, facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=1.5 * scale, zorder=2)
+        ax.add_patch(center_bg)
+        focus_rgba = _draw_mol_rgba(focus_mol, size=(420, 320))
+        focus_box = AnnotationBbox(
+            OffsetImage(focus_rgba, zoom=0.40 * scale),
+            (0.0, 0.07),
+            frameon=False,
+            zorder=4,
+        )
+        ax.add_artist(focus_box)
+
+        if metric == "%":
+            focus_sub = f"{focus_act:.4g}%"
+        else:
+            focus_sub = f"{_format_potency_label(metric, bold=True)} = {focus_act:.2f}"
+        ax.text(
+            0.0,
+            -0.31,
+            f"{resolved_focus}\n{focus_sub}",
+            ha="center",
+            va="center",
+            fontsize=max(4.0, 8.6 * scale),
+            fontweight="bold",
+            color="#0F172A",
+            zorder=5,
+        )
+
+        r_in = 0.49
+        r_out = 0.96
+        r_mol = 1.42
+        span_deg = 360.0 / k
+        gap_deg = min(2.0, span_deg * 0.07)
+        mol_zoom = (0.35 if k <= 8 else (0.33 if k <= 10 else 0.27)) * scale
+        data_per_px = (mol_zoom / 72.0) / max(in_per_data, 1e-6)
+
+        for idx_pos, (_, signed_disp, delta, sim, nbr_name, nbr_smi) in enumerate(selected):
+            center_deg = 90.0 - idx_pos * span_deg
+            t1 = center_deg - 0.5 * span_deg + 0.5 * gap_deg
+            t2 = center_deg + 0.5 * span_deg - 0.5 * gap_deg
+            rgba = cmap(norm(signed_disp))
+            wedge = mpatches.Wedge(
+                (0.0, 0.0),
+                r_out,
+                t1,
+                t2,
+                width=(r_out - r_in),
+                facecolor=rgba,
+                edgecolor="#FFFFFF",
+                linewidth=max(0.8, 1.6 * scale),
+                zorder=3,
+            )
+            ax.add_patch(wedge)
+
+            theta = math.radians(center_deg)
+            tx = 0.5 * (r_in + r_out) * math.cos(theta)
+            ty = 0.5 * (r_in + r_out) * math.sin(theta)
+            lum = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
+            txt_color = "#FFFFFF" if lum < 0.35 else "#0F172A"
+            short_name = nbr_name if len(nbr_name) <= 14 else nbr_name[:12] + "…"
+            sign_str = "+" if delta >= 0 else ""
+            wedge_lbl = f"{short_name}\nΔ: {sign_str}{delta:.2f}\nS: {sim:.2f}"
+            ax.text(
+                tx,
+                ty,
+                wedge_lbl,
+                ha="center",
+                va="center",
+                fontsize=max(3.0, (7.0 if k <= 10 else 6.2) * scale),
+                fontweight="bold",
+                color=txt_color,
+                zorder=5,
+            )
+
+            nbr_raw = Chem.MolFromSmiles(nbr_smi)
+            if nbr_raw is None:
+                raise ValueError(f"Could not parse SMILES for neighbor compound {nbr_name!r}: {nbr_smi!r}")
+            nbr_mol = Chem.RemoveHs(nbr_raw)
+            diff_atoms: list[int] = []
+            try:
+                mcs = rdFMCS.FindMCS([focus_mol, nbr_mol])
+                if mcs.numAtoms >= 3:
+                    mcs_q = Chem.MolFromSmarts(mcs.smartsString)
+                    focus_match = focus_mol.GetSubstructMatch(mcs_q)
+                    nbr_match = nbr_mol.GetSubstructMatch(mcs_q)
+                    if focus_match and nbr_match:
+                        rdDepictor.GenerateDepictionMatching2DStructure(nbr_mol, focus_mol, refPatt=mcs_q)
+                        if highlight_diff:
+                            mset = set(nbr_match)
+                            diff_atoms = [a.GetIdx() for a in nbr_mol.GetAtoms() if a.GetIdx() not in mset]
+                    else:
+                        rdDepictor.Compute2DCoords(nbr_mol)
+                else:
+                    rdDepictor.Compute2DCoords(nbr_mol)
+            except Exception:
+                rdDepictor.Compute2DCoords(nbr_mol)
+
+            if delta > 1e-12:
+                hl_rgb = gain_hl_rgb
+            elif delta < -1e-12:
+                hl_rgb = loss_hl_rgb
+            else:
+                hl_rgb = neutral_hl_rgb
+            nbr_rgba = _draw_mol_rgba(
+                nbr_mol,
+                size=(420, 320),
+                highlight_atoms=diff_atoms if highlight_diff else None,
+                highlight_color=hl_rgb,
+            )
+
+            # Position each outer molecule with guaranteed clearance for a uniform dashed connector
+            cos_t, sin_t = math.cos(theta), math.sin(theta)
+            r_start = r_out + 0.025
+            r_dash_end = r_out + 0.135
+            min_inner_r = r_dash_end + 0.065  # 0.065 data-unit breathing gap past dash tip
+            r_mol_eff = r_mol
+            ink_y, ink_x = np.nonzero(nbr_rgba[:, :, 3] > 20)
+            if len(ink_x) > 0:
+                img_h, img_w = nbr_rgba.shape[:2]
+                dx = (ink_x - 0.5 * img_w) * data_per_px
+                dy = (0.5 * img_h - ink_y) * data_per_px
+                d_perp = np.abs(-dx * sin_t + dy * cos_t)
+                inward_proj = -(dx * cos_t + dy * sin_t)
+                near_ray = d_perp <= 0.12
+                inward_reach = float(inward_proj[near_ray].max()) if np.any(near_ray) else float(inward_proj.max())
+                r_mol_eff = max(r_mol, min_inner_r + max(0.0, inward_reach))
+
+            mx = r_mol_eff * cos_t
+            my = r_mol_eff * sin_t
+            ax.plot(
+                [r_start * cos_t, r_dash_end * cos_t],
+                [r_start * sin_t, r_dash_end * sin_t],
+                color="#94A3B8",
+                lw=max(0.7, 1.1 * scale),
+                ls="--",
+                zorder=2,
+            )
+
+            nbr_box = AnnotationBbox(
+                OffsetImage(nbr_rgba, zoom=mol_zoom),
+                (mx, my),
+                frameon=False,
+                zorder=4,
+            )
+            ax.add_artist(nbr_box)
+
+        cax = fig.add_axes([0.85, 0.22, 0.025, 0.54])
+        sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, cax=cax)
+        cbar.ax.tick_params(labelsize=max(6.0, 10.0 * scale))
+        cax.text(0.5, 1.04, "Potency Gain (+)", transform=cax.transAxes, ha="center", va="bottom",
+                 fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=gain_lbl_rgb)
+        cax.text(0.5, -0.04, "Potency Loss (−)", transform=cax.transAxes, ha="center", va="top",
+                 fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=loss_lbl_rgb)
+
+        if title:
+            ax.set_title(
+                str(title),
+                fontsize=max(8.5, 15.8 * scale),
+                fontweight="bold",
+                pad=max(6.0, 12.0 * scale),
+                color="#0F172A",
+            )
+
+        if metric == "%":
+            delta_desc = "Change in % Activity"
+        else:
+            delta_desc = f"Change in {_format_potency_label(metric, bold=False)}"
+        ax.text(
+            0.0,
+            -1.78,
+            f"Δ = {delta_desc}   •   S = Similarity Score",
+            ha="center",
+            va="top",
+            fontsize=max(5.5, 10.2 * scale),
+            color="#475569",
+        )
+
+        if savefig is not None:
+            save_str = os.fspath(savefig)
+            parent = os.path.dirname(save_str)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fig.savefig(save_str, dpi=dpi, bbox_inches="tight", facecolor="white")
+
+        if show:
+            plt.show()
+            return None
+        return fig
 
 
 def _write_single_cliff_pml(
@@ -802,27 +1473,36 @@ def _write_single_cliff_pml(
         print(f"Activity cliff script written to {savepath}.")
 
 
-def _calculate_pic50(activity: Optional[list], units: str = "nM"):
-    # check values
-    for x in activity:
-        if np.any(x <= 0):
-            raise ValueError("Error! Input Activity must be greater than 0!")
+def _to_pscale(activity: Optional[list], units: str = "nM"):
+    """
+    Convert activity values to a higher-is-better numeric potency scale.
 
-    pic50 = []
-    for x in activity:
-        if units == "nM":
-            converted_ic = 9 - np.log10(x)
-        elif units == "uM" or units == "µM":
-            converted_ic = 6 - np.log10(x)
-        elif units == "mM":
-            converted_ic = 3 - np.log10(x)
-        else:
-            raise ValueError(f"Cannot Convert {x}!")
+    Molar concentration units (``'nM'``, ``'uM'``/``'µM'``, ``'mM'``) are converted via
+    ``-log10(c_M)``. Higher-is-better scales (``'%'``, ``'pIC50'``, ``'pKi'``, ``'pEC50'``,
+    ``'pKd'``, ``'raw'``) are returned as floats directly.
+    """
+    if units is None or not isinstance(units, str):
+        raise ValueError(f"Invalid units={units!r}.")
+    unit_clean = units.strip()
+    unit_lower = unit_clean.lower()
 
-        # converted_ic = np.round(converted_ic, decimals=3)
-        pic50.append(converted_ic)
+    if unit_clean in ("nM", "uM", "µM", "mM"):
+        for x in activity:
+            if np.any(x <= 0):
+                raise ValueError("Error! Input Activity must be greater than 0!")
+        offset = {"nM": 9.0, "uM": 6.0, "µM": 6.0, "mM": 3.0}[unit_clean]
+        return [float(offset - np.log10(x)) for x in activity]
 
-    return pic50
+    if unit_lower in ("%", "pct", "percent", "pic50", "pki", "pec50", "pkd", "pac50", "pgi50", "pkb", "raw"):
+        values = [float(x) for x in activity]
+        if any(np.isnan(v) or np.isinf(v) for v in values):
+            raise ValueError("Error! Input Activity must be finite numbers!")
+        return values
+
+    raise ValueError(
+        f"Unsupported units={units!r}. Expected 'nM', 'uM'/'µM', 'mM', '%', "
+        "'pIC50', 'pKi', 'pEC50', 'pKd', 'pAC50', 'pGI50', 'pKb', or 'raw'."
+    )
 
 
 def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):

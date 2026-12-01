@@ -555,6 +555,7 @@ class PLI:
             "cation_pi_angle": float(DEFAULT_CATION_PI_ANGLE),
             "metal_dist": float(DEFAULT_METAL_DIST),
             "vdw_tolerance": float(DEFAULT_VDW_TOLERANCE),
+            "clash_dist": float(DEFAULT_CLASH_DIST),
         }
         unknown_cutoffs = sorted(set(cutoffs.keys()) - set(default_cutoffs.keys()))
         if unknown_cutoffs:
@@ -2332,10 +2333,11 @@ class PLI:
         lig_conf_heavy = mol_no_h.GetConformer()
         lig_heavy_pos = lig_conf_heavy.GetPositions()
 
-        need_h_or_xb = bool(active_set & {"HBDonor", "HBAcceptor", "XBDonor", "XBAcceptor"})
+        need_h_or_xb = bool(active_set & {"HBDonor", "HBAcceptor", "XBDonor", "XBAcceptor", "Clash"})
         prot_donors = []
         prot_acceptors = []
         prot_halogens = []
+        hbond_pairs: set[tuple[tuple, int]] = set()
         if need_h_or_xb:
             for res in pocket_residues:
                 res_key = _residue_key(res)
@@ -2358,7 +2360,7 @@ class PLI:
                             c_pos = np.array(prot_conf.GetAtomPosition(c_nbrs[0].GetIdx()), dtype=float)
                             prot_halogens.append((res_key, p_idx, p_pos, c_pos))
 
-        if "HBDonor" in active_set:
+        if "HBDonor" in active_set or "Clash" in active_set:
             for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
                 d_atom = mol_full.GetAtomWithIdx(lig_f_idx)
                 d_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
@@ -2376,9 +2378,11 @@ class PLI:
                             acceptor_conf=prot_conf,
                         )
                         if ok:
-                            _record("HBDonor", res_key, lig_h_idx, p_idx)
+                            hbond_pairs.add((res_key, lig_h_idx))
+                            if "HBDonor" in active_set:
+                                _record("HBDonor", res_key, lig_h_idx, p_idx)
 
-        if "HBAcceptor" in active_set:
+        if "HBAcceptor" in active_set or "Clash" in active_set:
             for res_key, p_idx, d_atom, d_pos in prot_donors:
                 for lig_h_idx, lig_f_idx in lig_feats["acceptors"]:
                     a_atom = mol_full.GetAtomWithIdx(lig_f_idx)
@@ -2396,7 +2400,9 @@ class PLI:
                             acceptor_conf=lig_conf_full,
                         )
                         if ok:
-                            _record("HBAcceptor", res_key, lig_h_idx, p_idx)
+                            hbond_pairs.add((res_key, lig_h_idx))
+                            if "HBAcceptor" in active_set:
+                                _record("HBAcceptor", res_key, lig_h_idx, p_idx)
 
         if "XBDonor" in active_set:
             for x_idx, c_idx in lig_feats["halogen_donors"]:
@@ -2559,6 +2565,19 @@ class PLI:
                     dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
                     for l_idx in np.where(dists <= lig_rvdw + p_r + tol)[0]:
                         _record("VdWContact", res_key, int(l_idx), p_idx)
+
+        if "Clash" in active_set and len(lig_heavy_pos) > 0:
+            clash_cutoff = cutoffs["clash_dist"]
+            for res in pocket_residues:
+                if res["is_water"]:
+                    continue
+                res_key = _residue_key(res)
+                for p_idx in res["heavy_atom_indices"]:
+                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
+                    for l_idx in np.where(dists < clash_cutoff)[0]:
+                        if (res_key, int(l_idx)) not in hbond_pairs:
+                            _record("Clash", res_key, int(l_idx), p_idx)
 
         if count_mode == "binary":
             return {k: 1 for k, v in hits.items() if v}
