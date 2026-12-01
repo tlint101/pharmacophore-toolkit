@@ -369,6 +369,7 @@ PROLIG_INTERACTION_ORDER = (
     "MetalAcceptor",
     "Hydrophobic",
     "VdWContact",
+    "Clash",
 )
 
 PROLIG_DEFAULT_INTERACTIONS = (
@@ -446,6 +447,39 @@ PROLIG_COLORS = {
     "MetalAcceptor": (0.38823529411764707, 0.4, 0.9450980392156862),                 # indigo (#6366F1)
     "Hydrophobic": (0.39215686274509803, 0.4549019607843137, 0.5450980392156862),    # slate gray (#64748B)
     "VdWContact": (0.796078431372549, 0.8352941176470589, 0.8823529411764706),       # light cool gray (#CBD5E1)
+    "Clash": (0.8627450980392157, 0.0784313725490196, 0.23529411764705882),          # crimson (#DC143C)
+}
+
+# 3D volumetric activity-cliff field defaults & palette
+DEFAULT_FIELD_SPACING = 0.5
+DEFAULT_FIELD_PADDING = 3.5
+
+FIELD_COLORS = {
+    "ElecPos": FEATURE_COLORS["Donor"],                                              # royalblue (#4169E1)
+    "ElecNeg": FEATURE_COLORS["Acceptor"],                                           # orangered (#FF4500)
+    "HydroFav": FEATURE_COLORS["Hydrophobe"],                                        # seagreen (#2E8B57)
+    "StericUnfav": FEATURE_COLORS["Aromatic"],                                       # goldenrod (#DAA520)
+    "ActivePos": FEATURE_COLORS["Donor"],                                            # royalblue (#4169E1)
+    "ActiveNeg": FEATURE_COLORS["Acceptor"],                                         # orangered (#FF4500)
+    "ActiveHydrophobic": FEATURE_COLORS["Hydrophobe"],                               # seagreen (#2E8B57)
+    "ExploredShape": (0.8196078431372549, 0.8196078431372549, 0.8196078431372549),   # light gray (#D1D1D1)
+    "ExploredHydrophobic": FEATURE_COLORS["Hydrophobe"],                             # seagreen (#2E8B57)
+    "ExploredPos": FEATURE_COLORS["Donor"],                                          # royalblue (#4169E1)
+    "ExploredNeg": FEATURE_COLORS["Acceptor"],                                       # orangered (#FF4500)
+}
+
+FIELD_HEX_COLORS = {
+    "ElecPos": "#4169E1",
+    "ElecNeg": "#FF4500",
+    "HydroFav": "#2E8B57",
+    "StericUnfav": "#DAA520",
+    "ActivePos": "#4169E1",
+    "ActiveNeg": "#FF4500",
+    "ActiveHydrophobic": "#2E8B57",
+    "ExploredShape": "#D1D1D1",
+    "ExploredHydrophobic": "#2E8B57",
+    "ExploredPos": "#4169E1",
+    "ExploredNeg": "#FF4500",
 }
 
 
