@@ -452,7 +452,7 @@ class PLI:
         self,
         mol_names: Optional[list[str]] = None,
         interactions: Union[str, list[str]] = "default",
-        count: Union[str, bool] = "ligand",
+        count: bool = True,
         show_chain: Union[bool, str] = "auto",
         drop_empty: bool = True,
         **cutoffs,
@@ -466,10 +466,9 @@ class PLI:
             Interaction types to compute: 'default' (HBDonor, HBAcceptor, PiStacking, Hydrophobic, VdWContact),
             'all' (all supported classes with PiStacking combined), or an explicit list of interaction
             names from PROLIG_INTERACTION_ORDER (e.g., ['HBDonor', 'HBAcceptor', 'FaceToFace', 'EdgeToFace']).
-        :param count: Union[str, bool]
-            Contact counting mode: 'ligand' (default, unique contacting ligand atoms or rings per residue),
-            'pairs' (ProLIG count=True total atom/ring pairs), or 'binary' (0/1 presence). True/False map to
-            'ligand'/'binary'.
+        :param count: bool
+            If True (default), count unique contacting ligand atoms or rings per residue. If False, return
+            binary 0/1 interaction presence.
         :param show_chain: Union[bool, str]
             Whether to append chain IDs to residue column headers ('auto' appends chains only when multiple
             chains appear in the pocket; True always appends; False omits).
@@ -481,17 +480,11 @@ class PLI:
             pi_stacking_dist (5.5), pi_face_dist (4.4), pi_face_angle (30.0), pi_edge_angle (60.0),
             cation_pi_dist (6.0), cation_pi_angle (30.0), metal_dist (2.8), vdw_tolerance (0.0).
         :return: pd.DataFrame
-            DataFrame with 'mol_name', 'smiles', and grouped <Interaction>_<RES><NUM> integer count columns.
+            DataFrame with 'name', 'smiles', and grouped <Interaction>_<RES><NUM> integer count columns.
         """
-        if count is True:
-            count_mode = "ligand"
-        elif count is False:
-            count_mode = "binary"
-        elif isinstance(count, str) and count.lower() in ("ligand", "pairs", "binary"):
-            count_mode = count.lower()
-        else:
-            raise ValueError(
-                f"Invalid count={count!r}. Expected 'ligand', 'pairs', 'binary', True, or False."
+        if not isinstance(count, bool):
+            raise TypeError(
+                f"count must be a bool (True for ligand-atom counts, False for binary 0/1), got {count!r}."
             )
 
         if show_chain not in (True, False, "auto"):
@@ -578,7 +571,7 @@ class PLI:
                 heavy_to_full=h2f,
                 pocket_residues=pocket_res,
                 active_interactions=active,
-                count_mode=count_mode,
+                count=count,
                 cutoffs=resolved_cutoffs,
             )
             per_mol_hits.append(hits)
@@ -625,26 +618,26 @@ class PLI:
 
         records = []
         for (mol_name, smiles), hits in zip(per_mol_meta, per_mol_hits):
-            row: dict[str, Union[str, int]] = {"mol_name": mol_name, "smiles": smiles}
+            row: dict[str, Union[str, int]] = {"name": mol_name, "smiles": smiles}
             for col in col_names:
                 row[col] = 0
             for pair, val in hits.items():
                 col = pair_to_col.get(pair)
                 if col is not None and val > 0:
-                    if count_mode == "binary":
+                    if not count:
                         row[col] = 1
                     else:
                         row[col] = int(row[col]) + int(val)
             records.append(row)
 
-        df = pd.DataFrame(records, columns=["mol_name", "smiles", *col_names])
+        df = pd.DataFrame(records, columns=["name", "smiles", *col_names])
         for col in col_names:
             df[col] = df[col].astype(int)
         return df
 
     def plot_barcode(
         self,
-        df: Optional[pd.DataFrame] = None,
+        data: Optional[pd.DataFrame] = None,
         group_by: str = "interaction",
         show_counts: bool = False,
         legend: bool = True,
@@ -658,7 +651,7 @@ class PLI:
     ):
         """
         Render a categorical protein–ligand interaction fingerprint barcode plot using Matplotlib.
-        :param df: Optional[pd.DataFrame]
+        :param data: Optional[pd.DataFrame]
             Optional interaction count DataFrame produced by PLI.to_df(). When None (default), computed internally
             via ``self.to_df(**to_df_kwargs)``.
         :param group_by: str
@@ -684,8 +677,8 @@ class PLI:
         :param figsize: Optional[tuple[float, float]]
             Optional Matplotlib figure size (width, height) in inches. Auto-scaled from table dimensions when None.
         :param to_df_kwargs: dict
-            Optional keyword arguments forwarded to PLI.to_df() when df is None (e.g., interactions='all',
-            count='pairs'). When df is None, all loaded ligands are plotted automatically.
+            Optional keyword arguments forwarded to PLI.to_df() when data is None (e.g., interactions='all',
+            count=False). When data is None, all loaded ligands are plotted automatically.
         :return: Optional[matplotlib.figure.Figure]
             Returns the Matplotlib Figure when show=False, otherwise None.
         """
@@ -704,22 +697,27 @@ class PLI:
         else:
             plot_figsize = None
 
-        if df is None:
-            df = self.to_df(**to_df_kwargs)
+        if data is None:
+            data = self.to_df(**to_df_kwargs)
         else:
             if to_df_kwargs:
-                raise ValueError("Cannot specify both df and to_df keyword arguments.")
-            if not isinstance(df, pd.DataFrame):
-                raise TypeError("df must be a pandas DataFrame.")
+                raise ValueError("Cannot specify both data and to_df keyword arguments.")
+            if not isinstance(data, pd.DataFrame):
+                raise TypeError("data must be a pandas DataFrame.")
 
         palette = _resolve_color_palette(PROLIG_COLORS, color)
-        mol_labels = df["mol_name"].astype(str).tolist() if "mol_name" in df.columns else [str(i) for i in df.index]
-        parsed, ytick_pos, ytick_labels, dividers = _prepare_barcode_rows(df, group_by)
+        if "name" in data.columns:
+            mol_labels = data["name"].astype(str).tolist()
+        elif "mol_name" in data.columns:
+            mol_labels = data["mol_name"].astype(str).tolist()
+        else:
+            mol_labels = [str(i) for i in data.index]
+        parsed, ytick_pos, ytick_labels, dividers = _prepare_barcode_rows(data, group_by)
 
-        n_mols = len(df)
+        n_mols = len(data)
         n_rows = len(parsed)
         counts = (
-            np.nan_to_num(df[[col for col, _, _ in parsed]].to_numpy(dtype=float).T, nan=0.0)
+            np.nan_to_num(data[[col for col, _, _ in parsed]].to_numpy(dtype=float).T, nan=0.0)
             if n_mols > 0 and n_rows > 0
             else np.empty((0, 0), dtype=float)
         )
@@ -2293,7 +2291,7 @@ class PLI:
         heavy_to_full: dict[int, int],
         pocket_residues: list[dict],
         active_interactions: list[str],
-        count_mode: str,
+        count: bool,
         cutoffs: dict[str, float],
     ) -> dict[tuple[str, tuple], int]:
         """
@@ -2303,9 +2301,7 @@ class PLI:
         hits: dict[tuple[str, tuple], set] = {}
 
         def _record(itype: str, res_key: tuple, lig_unit, prot_unit) -> None:
-            hits.setdefault((itype, res_key), set()).add(
-                lig_unit if count_mode == "ligand" else (lig_unit, prot_unit)
-            )
+            hits.setdefault((itype, res_key), set()).add(lig_unit)
 
         if not pocket_residues or not active_set:
             return {}
@@ -2562,7 +2558,7 @@ class PLI:
                         if (res_key, int(l_idx)) not in hbond_pairs:
                             _record("Clash", res_key, int(l_idx), p_idx)
 
-        if count_mode == "binary":
+        if not count:
             return {k: 1 for k, v in hits.items() if v}
         return {k: len(v) for k, v in hits.items() if v}
 
@@ -3365,7 +3361,7 @@ def _prepare_barcode_rows(
     group_by: str,
 ) -> tuple[list[tuple[str, str, str]], list[float], list[str], list[float]]:
     """Parse, sort, and compute Y-axis tick centers and divider lines for PLI.plot_barcode()."""
-    raw_cols = [c for c in df.columns if c not in ("mol_name", "smiles")]
+    raw_cols = [c for c in df.columns if c not in ("name", "mol_name", "smiles")]
     parsed: list[tuple[str, str, str]] = []
     for col in raw_cols:
         col_str = str(col)
