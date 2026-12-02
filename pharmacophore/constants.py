@@ -455,31 +455,31 @@ DEFAULT_FIELD_SPACING = 0.5
 DEFAULT_FIELD_PADDING = 3.5
 
 FIELD_COLORS = {
-    "ElecPos": FEATURE_COLORS["Donor"],                                              # royalblue (#4169E1)
-    "ElecNeg": FEATURE_COLORS["Acceptor"],                                           # orangered (#FF4500)
-    "HydroFav": FEATURE_COLORS["Hydrophobe"],                                        # seagreen (#2E8B57)
-    "StericUnfav": FEATURE_COLORS["Aromatic"],                                       # goldenrod (#DAA520)
-    "ActivePos": FEATURE_COLORS["Donor"],                                            # royalblue (#4169E1)
-    "ActiveNeg": FEATURE_COLORS["Acceptor"],                                         # orangered (#FF4500)
-    "ActiveHydrophobic": FEATURE_COLORS["Hydrophobe"],                               # seagreen (#2E8B57)
+    "ElecPos": (0.11372549019607843, 0.3058823529411765, 0.8470588235294118),        # royal blue (#1D4ED8)
+    "ElecNeg": (0.7843137254901961, 0.11764705882352941, 0.11764705882352941),       # crimson (#C81E1E)
+    "HydroFav": (0.0, 0.6196078431372549, 0.45098039215686275),                      # emerald-teal (#009E73)
+    "StericUnfav": (0.9607843137254902, 0.8156862745098039, 0.2),                    # warm gold (#F5D033)
+    "ActivePos": (0.11372549019607843, 0.3058823529411765, 0.8470588235294118),      # royal blue (#1D4ED8)
+    "ActiveNeg": (0.7843137254901961, 0.11764705882352941, 0.11764705882352941),     # crimson (#C81E1E)
+    "ActiveHydrophobic": (0.0, 0.6196078431372549, 0.45098039215686275),             # emerald-teal (#009E73)
     "ExploredShape": (0.8196078431372549, 0.8196078431372549, 0.8196078431372549),   # light gray (#D1D1D1)
-    "ExploredHydrophobic": FEATURE_COLORS["Hydrophobe"],                             # seagreen (#2E8B57)
-    "ExploredPos": FEATURE_COLORS["Donor"],                                          # royalblue (#4169E1)
-    "ExploredNeg": FEATURE_COLORS["Acceptor"],                                       # orangered (#FF4500)
+    "ExploredHydrophobic": (0.0, 0.6196078431372549, 0.45098039215686275),           # emerald-teal (#009E73)
+    "ExploredPos": (0.11372549019607843, 0.3058823529411765, 0.8470588235294118),    # royal blue (#1D4ED8)
+    "ExploredNeg": (0.7843137254901961, 0.11764705882352941, 0.11764705882352941),   # crimson (#C81E1E)
 }
 
 FIELD_HEX_COLORS = {
-    "ElecPos": "#4169E1",
-    "ElecNeg": "#FF4500",
-    "HydroFav": "#2E8B57",
-    "StericUnfav": "#DAA520",
-    "ActivePos": "#4169E1",
-    "ActiveNeg": "#FF4500",
-    "ActiveHydrophobic": "#2E8B57",
+    "ElecPos": "#1D4ED8",
+    "ElecNeg": "#C81E1E",
+    "HydroFav": "#009E73",
+    "StericUnfav": "#F5D033",
+    "ActivePos": "#1D4ED8",
+    "ActiveNeg": "#C81E1E",
+    "ActiveHydrophobic": "#009E73",
     "ExploredShape": "#D1D1D1",
-    "ExploredHydrophobic": "#2E8B57",
-    "ExploredPos": "#4169E1",
-    "ExploredNeg": "#FF4500",
+    "ExploredHydrophobic": "#009E73",
+    "ExploredPos": "#1D4ED8",
+    "ExploredNeg": "#C81E1E",
 }
 
 
