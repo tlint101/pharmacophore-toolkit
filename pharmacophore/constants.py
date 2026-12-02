@@ -432,10 +432,7 @@ PROLIG_COLORS = {
     "Clash": (0.8627450980392157, 0.0784313725490196, 0.23529411764705882),          # crimson (#DC143C)
 }
 
-# 3D volumetric activity-cliff field defaults & palette
-DEFAULT_FIELD_SPACING = 0.5
-DEFAULT_FIELD_PADDING = 3.5
-
+# 3D volumetric activity-cliff field palette
 FIELD_COLORS = {
     "ElecPos": (0.11372549019607843, 0.3058823529411765, 0.8470588235294118),        # royal blue (#1D4ED8)
     "ElecNeg": (0.7843137254901961, 0.11764705882352941, 0.11764705882352941),       # crimson (#C81E1E)

@@ -22,8 +22,6 @@ from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors
 
 from pharmacophore.constants import (
-    DEFAULT_FIELD_PADDING,
-    DEFAULT_FIELD_SPACING,
     FIELD_COLORS,
     FIELD_HEX_COLORS,
     color_convert,
@@ -98,8 +96,8 @@ def _gaussian_smooth_3d(grid: np.ndarray, sigma_angstrom: float, spacing: float)
 
 def _build_shared_grid(
     mols: list[Chem.Mol],
-    spacing: float = DEFAULT_FIELD_SPACING,
-    padding: float = DEFAULT_FIELD_PADDING,
+    spacing: float = 0.5,
+    padding: float = 3.5,
 ) -> tuple[np.ndarray, tuple[int, int, int], float]:
     """Compute a shared 3D bounding-box grid covering all molecules plus padding."""
     if spacing <= 0:
@@ -672,8 +670,8 @@ class Cliffs:
         protein_path: Optional[Union[str, os.PathLike]] = None,
         align: Optional[str] = None,
         align_ref: int = 0,
-        spacing: float = DEFAULT_FIELD_SPACING,
-        padding: float = DEFAULT_FIELD_PADDING,
+        spacing: float = 0.5,
+        padding: float = 3.5,
         type: str = "jupyter",
     ):
         """
