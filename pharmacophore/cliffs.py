@@ -31,9 +31,9 @@ from pharmacophore.constants import (
 from pharmacophore.sar import _calculate_fingerprint, _to_pscale, _resolve_name_col
 
 _CLIFF_LAYERS = ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav")
-_CONSENSUS_LAYERS = ("ActiveNeg", "ActivePos", "ActiveHydrophobic")
+_ACTIVE_LAYERS = ("ActiveNeg", "ActivePos", "ActiveHydrophobic")
 _EXPLORED_LAYERS = ("ExploredShape", "ExploredHydrophobic", "ExploredNeg", "ExploredPos")
-_ALL_FIELD_LAYERS = _CLIFF_LAYERS + _CONSENSUS_LAYERS + _EXPLORED_LAYERS
+_ALL_FIELD_LAYERS = _CLIFF_LAYERS + _ACTIVE_LAYERS + _EXPLORED_LAYERS
 
 _MAX_GRID_VOXELS = 2_000_000
 
@@ -648,9 +648,9 @@ class Cliffs:
     hydrophobicity, and vdW shape occupancy) across 2+ aligned 3D ligands with bioactivity values,
     producing:
 
-    - Activity cliff volumetric fields (``ElecPos``, ``ElecNeg``, ``HydroFav``, ``StericUnfav``) in both global
-      consensus (``mode='series'``) and focus-scaled (``mode='molecule'``) modes,
-    - Active consensus fields (``ActiveNeg``, ``ActivePos``, ``ActiveHydrophobic``),
+    - Activity cliff volumetric fields (``ElecPos``, ``ElecNeg``, ``HydroFav``, ``StericUnfav``) in both
+      consensus (``mode='consensus'``) and focus-scaled (``mode='molecule'``) modes,
+    - Active-ligand fields (``ActiveNeg``, ``ActivePos``, ``ActiveHydrophobic``),
     - Regions-explored envelopes (``ExploredShape``, ``ExploredHydrophobic``, ``ExploredNeg``,
       ``ExploredPos``) and quantitative ``novelty_scores()``,
     - Optional receptor binding-site cavity sculpting and ranked residue cliff attribution
@@ -963,7 +963,7 @@ class Cliffs:
     def calc_fields(
         self,
         focus: Optional[Union[int, str]] = None,
-        mode: str = "series",
+        mode: str = "consensus",
         similarity: str = "hybrid",
         fp_type: str = "morgan",
         bits: int = 1024,
@@ -973,13 +973,13 @@ class Cliffs:
         clip_to_pocket: bool = True,
     ) -> dict[str, np.ndarray]:
         """
-        Compute 3D volumetric activity-cliff, active-consensus, and explored-space fields across molecules.
+        Compute 3D volumetric activity-cliff, active-ligand, and explored-space fields across molecules.
 
         Returned grid keys:
         - Activity Cliff Fields: ``'ElecPos'`` (Electrostatic Positive), ``'ElecNeg'`` (Electrostatic
           Negative), ``'HydroFav'`` (Favorable Hydrophobic), ``'StericUnfav'`` (Unfavorable Steric,
           computed as the negative component of the combined hydrophobic + vdW-shape difference field).
-        - Active Consensus Fields: ``'ActiveNeg'``, ``'ActivePos'``, ``'ActiveHydrophobic'``
+        - Active Fields: ``'ActiveNeg'``, ``'ActivePos'``, ``'ActiveHydrophobic'``
           (potency-weighted average of active ligands' own 3D fields; highlights shared/conserved
           features of potent binders rather than active-minus-inactive cliff differences).
         - Regions Explored Fields: ``'ExploredShape'``, ``'ExploredHydrophobic'``, ``'ExploredNeg'``,
@@ -988,7 +988,7 @@ class Cliffs:
         :param focus: Optional[Union[int, str]]
             Focus compound index or name required when ``mode='molecule'``.
         :param mode: str
-            Sets the output mode. Defaults to ``'series'``, which computes one fixed global consensus SAR map across
+            Sets the output mode. Defaults to ``'consensus'``, which computes one fixed global consensus SAR map across
             all compound pairs. Recommended for multi-compound comparison figures and for small or skewed activity
             distributions. Also supports ``'molecule'``, which sums pairs involving ``focus`` and scales against the
             single dataset-wide peak so lobe sizes grow and shrink dynamically with each compound's cliff strength.
@@ -1013,8 +1013,8 @@ class Cliffs:
             Dictionary mapping field layer names to 3D float64 voxel grids of shape ``self.grid_shape``.
         """
         mode_clean = mode.strip().lower()
-        if mode_clean not in ("series", "molecule"):
-            raise ValueError(f"Invalid mode={mode!r}. Expected 'series' or 'molecule'.")
+        if mode_clean not in ("consensus", "molecule"):
+            raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
         focus_idx: Optional[int] = None
         if mode_clean == "molecule":
             if focus is None:
@@ -1098,7 +1098,7 @@ class Cliffs:
         scale_e = max(float(np.abs(net_e_all).max()), 1e-8)
         scale_h = max(float(np.abs(net_h_all).max()), 1e-8)
 
-        if mode_clean == "series":
+        if mode_clean == "consensus":
             elec_pos = np.clip(np.maximum(net_e_all, 0.0) / scale_e, 0.0, 1.0)
             elec_neg = np.clip(np.maximum(-net_e_all, 0.0) / scale_e, 0.0, 1.0)
             hydro_fav = np.clip(np.maximum(net_h_all, 0.0) / scale_h, 0.0, 1.0)
@@ -1141,7 +1141,7 @@ class Cliffs:
             hydro_fav = np.clip(np.maximum(net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
             steric_unfav = np.clip(np.maximum(-net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
 
-        # Active Consensus Fields (potency-weighted average emphasizing most active compounds)
+        # Active Fields (potency-weighted average emphasizing most active compounds)
         a_min = float(self._activities.min())
         a_max = float(self._activities.max())
         a_span = a_max - a_min
@@ -1283,7 +1283,7 @@ class Cliffs:
 
     def pocket_summary(
         self,
-        mode: str = "series",
+        mode: str = "consensus",
         focus: Optional[Union[int, str]] = None,
         contact_cutoff: float = 4.5,
         clash_dist: float = 2.2,
@@ -1296,7 +1296,7 @@ class Cliffs:
 
         Requires ``protein_path`` to have been supplied during initialization.
         :param mode: str
-            Sets the field mode used for pocket attribution. Defaults to ``'series'``, which evaluates one fixed
+            Sets the field mode used for pocket attribution. Defaults to ``'consensus'``, which evaluates one fixed
             global consensus SAR map across all compound pairs and is recommended for general pocket summaries and
             small or skewed activity distributions. Also supports ``'molecule'``, which evaluates focus-compound
             cliff fields scaled against the dataset-wide peak and is recommended for spotlighting extreme actives or
@@ -1454,7 +1454,7 @@ class Cliffs:
         mol: Optional[Union[int, str, list[Union[int, str]], tuple[Union[int, str], ...]]] = None,
         mode: Optional[str] = None,
         layers: Optional[list[str]] = None,
-        include_consensus: bool = False,
+        include_active: bool = False,
         include_explored: bool = False,
         isolevel: float = 0.50,
         transparency: Optional[Union[float, dict[str, float]]] = None,
@@ -1473,7 +1473,7 @@ class Cliffs:
 
         Scripts style only the generated volumetric field objects (leaving the active PyMOL
         session's background color, lighting, camera, and existing protein/ligand styles intact).
-        When exporting one script (``mol=None`` for global series fields, or a single molecule),
+        When exporting one script (``mol=None`` for consensus cliff fields, or a single molecule),
         ``savepath`` may be an explicit ``.pml`` path or an output directory. When exporting
         multiple molecules (``mol='all'`` or a sequence of indices/names), ``savepath`` must be an
         output directory and writes ``<mol_name>_fields.pml`` per molecule with molecule-prefixed
@@ -1481,28 +1481,30 @@ class Cliffs:
         :param savepath: Union[str, os.PathLike]
             Required ``.pml`` file path (single script) or output directory path.
         :param mol: Optional[Union[int, str, list[Union[int, str]], tuple[Union[int, str], ...]]]
-            ``None`` (default: single series consensus script), ``'all'`` (one script per molecule),
+            ``None`` (default: single consensus cliff script), ``'all'`` (one script per molecule),
             a single molecule index/name, or a sequence of indices/names.
         :param mode: Optional[str]
-            Sets the output mode to ``'series'`` or ``'molecule'``. Defaults to ``'series'`` when ``mol is None``
-            and ``'molecule'`` when specific molecule(s) are selected. ``'series'`` exports one fixed global
-            consensus SAR map across all compound pairs and is recommended for multi-compound comparison figures
-            and for small or skewed activity distributions. ``'molecule'`` scales lobe sizes dynamically against
-            the single dataset-wide peak for each compound and is recommended for spotlighting extreme actives or
-            steric-cliff outliers in a well-spread continuous potency series (e.g., ``pIC50``/``pKi``); mid-potency
-            or flat-SAR compounds may fall below ``isolevel`` and export no cliff lobes.
+            Sets the output mode to ``'consensus'`` or ``'molecule'``. Defaults to ``'consensus'`` when
+            ``mol is None`` and ``'molecule'`` when specific molecule(s) are selected. ``'consensus'`` exports
+            one fixed global consensus SAR map across all compound pairs and is recommended for multi-compound
+            comparison figures and for small or skewed activity distributions. ``'molecule'`` scales lobe sizes
+            dynamically against the single dataset-wide peak for each compound and is recommended for
+            spotlighting extreme actives or steric-cliff outliers in a well-spread continuous potency series
+            (e.g., ``pIC50``/``pKi``); mid-potency or flat-SAR compounds may fall below ``isolevel`` and export
+            no cliff lobes.
         :param layers: Optional[list[str]]
             Explicit list of field layer names to export (subset of ``ElecPos``, ``ElecNeg``,
             ``HydroFav``, ``StericUnfav``, ``ActivePos``, ``ActiveNeg``, ``ActiveHydrophobic``,
             ``ExploredShape``, ``ExploredHydrophobic``, ``ExploredPos``, ``ExploredNeg``). Defaults
-            to the 4 cliff layers plus optional consensus/explored flags.
-        :param include_consensus: bool
+            to the 4 cliff layers plus optional active/explored flags.
+        :param include_active: bool
             Include ``ActiveNeg``, ``ActivePos``, and ``ActiveHydrophobic`` layers (potency-weighted
             average of the active ligands' own fields showing conserved favorable features of potent
-            binders, loaded in a disabled PyMOL group so you can toggle them cleanly on demand).
+            binders, loaded in a disabled ``<prefix>_ActiveFields`` PyMOL group so you can toggle them
+            cleanly on demand).
         :param include_explored: bool
             Include ``ExploredShape`` and ``ExploredHydrophobic`` layers (loaded in a disabled
-            PyMOL group so you can toggle them cleanly on demand).
+            ``<prefix>_RegionsExplored`` PyMOL group so you can toggle them cleanly on demand).
         :param isolevel: float
             Isosurface/isomesh contour threshold in normalized field units (default ``0.50``).
         :param transparency: Optional[Union[float, dict[str, float]]]
@@ -1551,8 +1553,8 @@ class Cliffs:
                 raise ValueError(f"Unknown field layer(s): {unknown}. Supported: {list(_ALL_FIELD_LAYERS)}.")
         else:
             selected_layers = list(_CLIFF_LAYERS)
-            if include_consensus:
-                selected_layers.extend(_CONSENSUS_LAYERS)
+            if include_active:
+                selected_layers.extend(_ACTIVE_LAYERS)
             if include_explored:
                 selected_layers.extend(("ExploredShape", "ExploredHydrophobic"))
 
@@ -1573,8 +1575,8 @@ class Cliffs:
 
         # Determine export targets
         if mol is None:
-            resolved_mode = mode if mode is not None else "series"
-            targets: list[tuple[Optional[int], str]] = [(None, "Series")]
+            resolved_mode = mode if mode is not None else "consensus"
+            targets: list[tuple[Optional[int], str]] = [(None, "Consensus")]
         elif isinstance(mol, str) and mol.strip().lower() == "all":
             resolved_mode = mode if mode is not None else "molecule"
             targets = [(i, self.mol_names[i]) for i in range(len(self.mols))]
@@ -1647,7 +1649,7 @@ class Cliffs:
     def view_cliffs(
         self,
         mol: Optional[Union[int, str]] = None,
-        mode: str = "series",
+        mode: str = "consensus",
         layers: Optional[list[str]] = None,
         isolevel: float = 0.50,
         opacity: float = 0.60,
@@ -1661,13 +1663,13 @@ class Cliffs:
         :param mol: Optional[Union[int, str]]
             Initial molecule index or name displayed in the viewer (defaults to highest-potency molecule).
         :param mode: str
-            Sets the initial field mode to ``'series'`` (default, Consensus; ``'consensus'`` is also accepted)
-            or ``'molecule'`` (Per-Molecule Cliffs). ``'series'`` shows one fixed global consensus SAR map across
-            all compound pairs and is recommended for comparing multiple ligands or small/skewed activity
-            distributions. ``'molecule'`` scales lobe sizes dynamically against the single dataset-wide peak and
-            is recommended for spotlighting extreme actives or steric-cliff outliers in a well-spread continuous
-            potency series (e.g., ``pIC50``/``pKi``); mid-potency or flat-SAR compounds may fall below
-            ``isolevel``.
+            Sets the initial field mode to ``'consensus'`` (default, Consensus) or ``'molecule'``
+            (Per-Molecule Cliffs). ``'consensus'`` shows one fixed global consensus SAR map across all
+            compound pairs and is recommended for comparing multiple ligands or small/skewed activity
+            distributions. ``'molecule'`` scales lobe sizes dynamically against the single dataset-wide
+            peak and is recommended for spotlighting extreme actives or steric-cliff outliers in a
+            well-spread continuous potency series (e.g., ``pIC50``/``pKi``); mid-potency or flat-SAR
+            compounds may fall below ``isolevel``.
         :param layers: Optional[list[str]]
             Initial visible field layers (defaults to ``['ElecPos', 'ElecNeg', 'HydroFav', 'StericUnfav']``).
         :param isolevel: float
@@ -1684,10 +1686,8 @@ class Cliffs:
             Additional keyword arguments forwarded to :meth:`calc_fields`.
         """
         mode_clean = mode.strip().lower()
-        if mode_clean == "consensus":
-            mode_clean = "series"
-        if mode_clean not in ("series", "molecule"):
-            raise ValueError(f"Invalid mode={mode!r}. Expected 'series' ('consensus') or 'molecule'.")
+        if mode_clean not in ("consensus", "molecule"):
+            raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
 
         _, hex_map = _normalize_color_overrides(color)
         init_idx = (
@@ -1796,8 +1796,8 @@ class Cliffs:
             style={"description_width": "initial"},
         )
         mode_dd = widgets.Dropdown(
-            options=[("Consensus", "series"), ("Per-Molecule Cliffs", "molecule")],
-            value=init_mode if init_mode in ("series", "molecule") else "series",
+            options=[("Consensus", "consensus"), ("Per-Molecule Cliffs", "molecule")],
+            value=init_mode if init_mode in ("consensus", "molecule") else "consensus",
             description="Mode:",
             style={"description_width": "initial"},
         )
@@ -1812,9 +1812,9 @@ class Cliffs:
         cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (Red)", indent=False, layout=cb_layout)
         cb_hfav = widgets.Checkbox(value="HydroFav" in init_layers, description="HydroFav (Green)", indent=False, layout=cb_layout)
         cb_sunf = widgets.Checkbox(value="StericUnfav" in init_layers, description="StericUnfav (Gold)", indent=False, layout=cb_layout)
-        cb_con = widgets.Checkbox(
-            value=any(l in init_layers for l in _CONSENSUS_LAYERS),
-            description="Active Consensus",
+        cb_act = widgets.Checkbox(
+            value=any(l in init_layers for l in _ACTIVE_LAYERS),
+            description="Active Fields",
             indent=False,
             layout=cb_layout,
         )
@@ -1842,8 +1842,8 @@ class Cliffs:
                 vis.append("HydroFav")
             if cb_sunf.value:
                 vis.append("StericUnfav")
-            if cb_con.value:
-                vis.extend(_CONSENSUS_LAYERS)
+            if cb_act.value:
+                vis.extend(_ACTIVE_LAYERS)
             if cb_exp.value:
                 vis.extend(("ExploredShape", "ExploredHydrophobic"))
 
@@ -1881,7 +1881,7 @@ class Cliffs:
                 out.clear_output(wait=True)
                 viewer.show()
 
-        cb_list = [cb_epos, cb_eneg, cb_hfav, cb_sunf, cb_con, cb_exp]
+        cb_list = [cb_epos, cb_eneg, cb_hfav, cb_sunf, cb_act, cb_exp]
         if cb_prot is not None:
             cb_list.append(cb_prot)
 
@@ -1912,8 +1912,8 @@ class Cliffs:
     ) -> str:
         """Build self-contained HTML/JS volumetric viewer payload for Marimo notebooks."""
         self._ensure_mol_fields()
-        series_fields = self.calc_fields(mode="series", **field_kwargs)
-        layers_to_pack = list(_CLIFF_LAYERS) + list(_CONSENSUS_LAYERS) + ["ExploredShape", "ExploredHydrophobic"]
+        consensus_fields = self.calc_fields(mode="consensus", **field_kwargs)
+        layers_to_pack = list(_CLIFF_LAYERS) + list(_ACTIVE_LAYERS) + ["ExploredShape", "ExploredHydrophobic"]
 
         def _pack_u8(arr: np.ndarray) -> dict:
             vmin = float(arr.min())
@@ -1930,7 +1930,7 @@ class Cliffs:
                 "b64": base64.b64encode(q.tobytes()).decode("ascii"),
             }
 
-        series_packed = {lname: _pack_u8(series_fields[lname]) for lname in layers_to_pack}
+        consensus_packed = {lname: _pack_u8(consensus_fields[lname]) for lname in layers_to_pack}
         mols_payload = []
         for i in range(len(self.mols)):
             mf = self.calc_fields(focus=i, mode="molecule", **field_kwargs)
@@ -1976,7 +1976,7 @@ class Cliffs:
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
             <select id="molSel"></select>
             <select id="modeSel">
-              <option value="series">Consensus</option>
+              <option value="consensus">Consensus</option>
               <option value="molecule">Per-Molecule Cliffs</option>
             </select>
             <label>Iso <input id="iso" type="range" min="0.10" max="0.90" step="0.05" value="{init_isolevel:.2f}" style="width:85px"><span id="isoVal">{init_isolevel:.2f}</span></label>
@@ -1997,7 +1997,7 @@ class Cliffs:
             <label><input type="checkbox" class="lyr" value="ElecNeg" {"checked" if "ElecNeg" in init_layers else ""}> <span style="color:{hex_map['ElecNeg']}">&#9632;</span> ElecNeg</label>
             <label><input type="checkbox" class="lyr" value="HydroFav" {"checked" if "HydroFav" in init_layers else ""}> <span style="color:{hex_map['HydroFav']}">&#9632;</span> HydroFav</label>
             <label><input type="checkbox" class="lyr" value="StericUnfav" {"checked" if "StericUnfav" in init_layers else ""}> <span style="color:{hex_map['StericUnfav']}">&#9632;</span> StericUnfav</label>
-            <label><input type="checkbox" id="cbCon" {"checked" if any(l in init_layers for l in _CONSENSUS_LAYERS) else ""}> Active Consensus</label>
+            <label><input type="checkbox" id="cbAct" {"checked" if any(l in init_layers for l in _ACTIVE_LAYERS) else ""}> Active Fields</label>
             <label><input type="checkbox" id="cbExp" {"checked" if any(l in init_layers for l in _EXPLORED_LAYERS) else ""}> Regions Explored</label>
             {('<label><input type="checkbox" id="cbProt" checked> Protein</label>' if pdb_text is not None else '')}
           </div>
@@ -2006,7 +2006,7 @@ class Cliffs:
         <script>
         const GRID = {json.dumps(grid_meta)};
         const COLORS = {json.dumps(hex_map)};
-        const SERIES = {json.dumps(series_packed)};
+        const CONSENSUS = {json.dumps(consensus_packed)};
         const MOLS = {json.dumps(mols_payload)};
         const PROTEIN = {json.dumps(pdb_text)};
         const POCKET_SELS = {json.dumps(pocket_sels)};
@@ -2017,7 +2017,7 @@ class Cliffs:
         const opaEl = document.getElementById("opa");
         MOLS.forEach((m, i) => molSel.add(new Option(m.label, i)));
         molSel.value = "{init_idx}";
-        modeSel.value = "{init_mode if init_mode in ('series', 'molecule') else 'series'}";
+        modeSel.value = "{init_mode if init_mode in ('consensus', 'molecule') else 'consensus'}";
         const viewer = $3Dmol.createViewer(box, {{backgroundColor: "white"}});
 
         function unpackToDX(packed) {{
@@ -2071,11 +2071,11 @@ class Cliffs:
 
           const active = [];
           document.querySelectorAll(".lyr:checked").forEach(el => active.push(el.value));
-          if (document.getElementById("cbCon").checked) active.push("ActiveNeg", "ActivePos", "ActiveHydrophobic");
+          if (document.getElementById("cbAct").checked) active.push("ActiveNeg", "ActivePos", "ActiveHydrophobic");
           if (document.getElementById("cbExp").checked) active.push("ExploredShape", "ExploredHydrophobic");
 
           active.forEach(lname => {{
-            const packed = (mode === "molecule" && MOLS[idx].cliffs[lname]) ? MOLS[idx].cliffs[lname] : SERIES[lname];
+            const packed = (mode === "molecule" && MOLS[idx].cliffs[lname]) ? MOLS[idx].cliffs[lname] : CONSENSUS[lname];
             if (!packed || packed.vmax <= iso) return;
             const dx = unpackToDX(packed);
             viewer.addVolumetricData(dx, "dx", {{isoval: iso, color: COLORS[lname] || "{FIELD_HEX_COLORS['ElecPos']}", opacity: opa, smoothness: 1}});
@@ -2105,7 +2105,7 @@ class Cliffs:
           document.body.appendChild(a); a.click(); a.remove();
         }}
 
-        [molSel, modeSel, isoEl, opaEl, document.getElementById("cbCon"), document.getElementById("cbExp"), document.getElementById("cbProt")].forEach(
+        [molSel, modeSel, isoEl, opaEl, document.getElementById("cbAct"), document.getElementById("cbExp"), document.getElementById("cbProt")].forEach(
           el => el && el.addEventListener("change", () => render(false))
         );
         document.querySelectorAll(".lyr").forEach(el => el.addEventListener("change", () => render(false)));
@@ -2177,8 +2177,8 @@ def _write_single_field_pml(
         rgb = rgb_map.get(lname, FIELD_COLORS[lname])
         if lname in _CLIFF_LAYERS:
             group_tag = "CliffFields"
-        elif lname in _CONSENSUS_LAYERS:
-            group_tag = "ActiveConsensus"
+        elif lname in _ACTIVE_LAYERS:
+            group_tag = "ActiveFields"
         else:
             group_tag = "RegionsExplored"
         encoded_layers.append(
@@ -2271,7 +2271,7 @@ def _write_single_field_pml(
         "for _gname, _members in _cf_groups.items():",
         "    _full_g = f'{_cf_prefix}_{_gname}'",
         "    _cmd.group(_full_g, ' '.join(_members))",
-        "    if _cf_disable_secondary and _gname in ('ActiveConsensus', 'RegionsExplored'):",
+        "    if _cf_disable_secondary and _gname in ('ActiveFields', 'RegionsExplored'):",
         "        _cmd.disable(_full_g)",
     ]
 
