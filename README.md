@@ -30,8 +30,10 @@ conda env create -f environment.yaml
 ## Tutorials
 
 Tutorials are written as Jupyter Notebooks and can be found [here](https://pharmacophore-toolkit.readthedocs.io/en/latest/tutorials/tutorials.html). The 3D drawing tools are also supported in 
-Marimo notebooks, which can be found [here](https://github.com/tlint101/pharmacophore-toolkit/tree/main/tutorials). The Pharmacophore-Toolkit can generate 
-several types of images:
+Marimo notebooks, which can be found [here](https://github.com/tlint101/pharmacophore-toolkit/tree/main/tutorials). Users can generate pharmacophores on the molecules, generate
+protein-ligand interaction tables, and volumetric 3D cliffs. 
+
+The Pharmacophore-Toolkit can generate several types of images:
 
 ## Example Images
 
@@ -98,6 +100,23 @@ the [RDKit blog](https://greglandrum.github.io/rdkit-blog/posts/2020-01-03-simil
     at the <a href="https://www.rdkit.org/docs/source/rdkit.Chem.Draw.SimilarityMaps.html">RDKit documentation</a>.
     </figcaption>
 </figure>
+
+### Volumetric 3D Cliffs
+
+Volumetric 3D Cliffs can also be rendered. Unlike the examples above, the volumetric cliffs take into account the 
+protein-ligand interactions. Once calculated, the information can be rendered in the notebook or as a .pml file for use
+in PyMOl. The cliff spheres can be rendered based on activities across a series of molecules or by individual molecules.
+
+<figure>
+    <img src="img/vc_example.png" width="400">
+    <figcaption>
+    Example image of volumetric 3D cliffs rendred in PyMOL. The cliffs presented were calculated across a series of 
+    molecules. Royal Blue - Positive Electrostatics, Crimson Red - Negative Electrostatics, Emerald Teal - Favorable 
+    Hydrophobic, Gold - Unfavorable Steric.
+    </figcaption>
+</figure>
+
+Additional information can be found in the tutorials.
 
 ## Citation
 If you find this helpful in your work, consider a citation:
