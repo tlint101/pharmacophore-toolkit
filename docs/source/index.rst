@@ -19,13 +19,18 @@ Welcome to Pharmacophore-Toolkit Documentation!
 
 .. toctree::
    :caption: API reference
-   :maxdepth: 2
+   :maxdepth: 1
 
-   modules
+   api/pharmacophore
+   api/draw
+   api/view
+   api/pli
+   api/sar
+   api/cliffs
+   api/constants
 
 Indices and tables
 ==================
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-``_

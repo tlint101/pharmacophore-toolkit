@@ -8,7 +8,7 @@ If you find Pharmacophore-Toolkit useful in your research or work, please consid
   title = {Pharmacophore-Toolkit},
   year = {2026},
   url = {https://github.com/tlint101/pharmacophore-toolkit.git},
-  version = {v1.0.0}
+  version = {vX.X.X}
 }
 ```
 

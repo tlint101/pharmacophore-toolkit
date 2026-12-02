@@ -32,12 +32,14 @@ nb_execution_timeout = 480
 
 myst_enable_extensions = [
     "colon_fence",
+    "dollarmath",
     "html_image",
     "html_admonition",
 ]
 
 templates_path = ['_templates']
-exclude_patterns = []
+exclude_patterns = ['**/.ipynb_checkpoints']
+autoclass_content = 'both'
 
 # mock import
 autodoc_mock_imports = [
