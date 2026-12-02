@@ -44,7 +44,7 @@ def _make_aligned_series() -> tuple[pd.DataFrame, list[Chem.Mol]]:
 def _make_pocket_aligned_series() -> tuple[pd.DataFrame, list[Chem.Mol]]:
     """Embed 4 phenethylamine analogs constrained onto mescaline (A1AFW.sdf) inside 9AS5_nolig.pdb."""
     df, _ = _make_aligned_series()
-    template = next(m for m in Chem.SDMolSupplier(str(DATA_DIR / "A1AFW.sdf"), removeHs=False) if m is not None)
+    template = next(m for m in Chem.SDMolSupplier(str(DATA_DIR / "pdb_structure" / "A1AFW.sdf"), removeHs=False) if m is not None)
     core = Chem.MolFromSmarts("c1ccc(CCN)cc1")
     core_match = template.GetSubstructMatch(core)
     assert core_match, "Template mescaline core not matched"
@@ -176,14 +176,14 @@ def test_cliffs_fields_disparity_novelty_and_modes(tmp_path):
     assert (disp["activity_1"] >= disp["activity_2"]).all()
     assert disp["disparity"].is_monotonic_decreasing
 
-    fields_series = cliffs.calc_fields(mode="series")
+    fields_consensus = cliffs.calc_fields(mode="consensus")
     for key in ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav", "ActivePos", "ActiveNeg", "ActiveHydrophobic", "ExploredShape"):
-        assert key in fields_series
-        assert fields_series[key].shape == cliffs.grid_shape
-        assert float(fields_series[key].max()) > 0.0
+        assert key in fields_consensus
+        assert fields_consensus[key].shape == cliffs.grid_shape
+        assert float(fields_consensus[key].max()) > 0.0
     # Signed net accumulation guarantees zero overlap between opposing fields
-    assert float(((fields_series["ElecPos"] > 0.0) & (fields_series["ElecNeg"] > 0.0)).sum()) == 0.0
-    assert float(((fields_series["HydroFav"] > 0.0) & (fields_series["StericUnfav"] > 0.0)).sum()) == 0.0
+    assert float(((fields_consensus["ElecPos"] > 0.0) & (fields_consensus["ElecNeg"] > 0.0)).sum()) == 0.0
+    assert float(((fields_consensus["HydroFav"] > 0.0) & (fields_consensus["StericUnfav"] > 0.0)).sum()) == 0.0
 
     # Dynamic per-molecule sizing: extreme cliff compound vs intermediate compound
     fields_extreme = cliffs.calc_fields(focus="NB_26diOMe", mode="molecule")
@@ -198,40 +198,48 @@ def test_cliffs_fields_disparity_novelty_and_modes(tmp_path):
     # Marimo HTML builder
     html = cliffs._build_marimo_html(
         init_idx=0,
-        init_mode="series",
+        init_mode="consensus",
         init_layers=["ElecPos", "ElecNeg", "HydroFav", "StericUnfav"],
         init_isolevel=0.35,
         init_opacity=0.6,
         window=(600, 480),
         prefix="test",
-        hex_map={"ElecPos": "#4169E1", "ElecNeg": "#FF4500", "HydroFav": "#2E8B57", "StericUnfav": "#DAA520",
-                 "ActivePos": "#4169E1", "ActiveNeg": "#FF4500", "ActiveHydrophobic": "#2E8B57",
-                 "ExploredShape": "#D1D1D1", "ExploredHydrophobic": "#2E8B57"},
+        hex_map={"ElecPos": "#1D4ED8", "ElecNeg": "#C81E1E", "HydroFav": "#009E73", "StericUnfav": "#F5D033",
+                 "ActivePos": "#1D4ED8", "ActiveNeg": "#C81E1E", "ActiveHydrophobic": "#009E73",
+                 "ExploredShape": "#D1D1D1", "ExploredHydrophobic": "#009E73"},
         field_kwargs={},
     )
     assert "addVolumetricData" in html
     assert "3Dmol-min.js" in html
-    assert '<option value="series">Consensus</option>' in html
+    assert '<option value="consensus">Consensus</option>' in html
+    assert "Active Fields" in html
+    assert "Active Consensus" not in html
     assert "Series Consensus" not in html
+    assert "smoothness: 1" in html
+    assert "smoothness: 4" not in html
     import inspect
-    assert inspect.signature(Cliffs.view_cliffs).parameters["mode"].default == "series"
+    assert inspect.signature(Cliffs.view_cliffs).parameters["mode"].default == "consensus"
+    assert inspect.signature(Cliffs.calc_fields).parameters["mode"].default == "consensus"
+    assert inspect.signature(Cliffs.pocket_summary).parameters["mode"].default == "consensus"
+    assert "include_active" in inspect.signature(Cliffs.output_cliffs).parameters
+    assert "include_consensus" not in inspect.signature(Cliffs.output_cliffs).parameters
 
 
 def test_cliffs_pymol_pml_export_and_embedded_decoder(tmp_path):
     df, mols = _make_aligned_series()
     cliffs = Cliffs(df, mols=mols, align="mcs", spacing=1.0)
 
-    pml_path = tmp_path / "series_fields.pml"
+    pml_path = tmp_path / "consensus_fields.pml"
     out = cliffs.output_cliffs(
         savepath=pml_path,
-        include_consensus=True,
+        include_active=True,
         include_explored=True,
         embed_ligand=True,
         export_dx=True,
     )
     assert out == str(pml_path)
     assert pml_path.is_file()
-    assert (tmp_path / "series_fields_ElecPos.dx").is_file()
+    assert (tmp_path / "consensus_fields_ElecPos.dx").is_file()
 
     # Execute the embedded python...python end block with a mock pymol module
     text = pml_path.read_text()
@@ -278,9 +286,9 @@ def test_cliffs_pymol_pml_export_and_embedded_decoder(tmp_path):
     assert all("object 1 class gridpositions counts" in hdr for _, hdr in loaded_maps)
     assert len(created_surfs) == len(loaded_maps)
     assert any("CliffFields" in g for g, _ in created_groups)
-    assert "Series_ActiveConsensus" in disabled_objs
-    assert "Series_RegionsExplored" in disabled_objs
-    assert loaded_mols == ["Series_ligand"]
+    assert "Consensus_ActiveFields" in disabled_objs
+    assert "Consensus_RegionsExplored" in disabled_objs
+    assert loaded_mols == ["Consensus_ligand"]
 
     # Mesh style export check
     mesh_pml = tmp_path / "mesh_fields.pml"
@@ -296,7 +304,7 @@ def test_cliffs_pymol_pml_export_and_embedded_decoder(tmp_path):
 
 def test_cliffs_protein_pocket_integration_and_pli_clashes(tmp_path):
     df, mols = _make_pocket_aligned_series()
-    pdb_path = str(DATA_DIR / "9AS5_nolig.pdb")
+    pdb_path = str(DATA_DIR / "pdb_structure" / "9AS5_nolig.pdb")
 
     # Verify PLI Clash support in to_df()
     pli = PLI(pdb_path, mols, add_hs=False)
@@ -327,6 +335,20 @@ def test_cliffs_protein_pocket_integration_and_pli_clashes(tmp_path):
     content = pml_out.read_text()
     assert "polymer.protein and" in content
     assert "cliff_pocket" in content
+
+    # Marimo HTML includes Protein toggle when protein_path is provided
+    html_prot = cliffs._build_marimo_html(
+        init_idx=0,
+        init_mode="consensus",
+        init_layers=["ElecPos", "ElecNeg", "HydroFav", "StericUnfav"],
+        init_isolevel=0.50,
+        init_opacity=0.60,
+        window=(600, 480),
+        prefix="prot",
+        hex_map={"ElecPos": "#1D4ED8", "ElecNeg": "#C81E1E", "HydroFav": "#009E73", "StericUnfav": "#F5D033"},
+        field_kwargs={},
+    )
+    assert 'id="cbProt"' in html_prot
 
 
 def test_cliffs_mol_matching_canonical_smiles_before_row_order():

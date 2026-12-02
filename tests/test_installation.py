@@ -72,12 +72,15 @@ def test_sar():
 
 
 def test_pli():
-    pli = PLI(str(DATA_DIR / "7WC5_nolig.pdb"), str(DATA_DIR / "91Q.sdf"))
+    pli = PLI(str(DATA_DIR / "pdb_structure" / "7WC5_nolig.pdb"), str(DATA_DIR / "pdb_structure" / "91Q.sdf"))
     df = pli.to_df()
+    df_bin = pli.to_df(count=False)
     fig_2d = pli.draw(show=False)
     fig_bar = pli.plot_barcode(show=False)
     plt.close("all")
     assert not df.empty
+    assert list(df.columns[:2]) == ["name", "smiles"]
+    assert set(df_bin.iloc[:, 2:].to_numpy().ravel().tolist()).issubset({0, 1})
     assert fig_2d is not None
     assert fig_bar is not None
 
@@ -92,7 +95,7 @@ def test_cliffs():
         }
     )
     cliffs = Cliffs(df, mols=mols, align="o3a", spacing=1.0)
-    fields = cliffs.calc_fields(mode="series")
+    fields = cliffs.calc_fields(mode="consensus")
     disp = cliffs.disparity_matrix()
     nov = cliffs.novelty_scores()
     assert {"ElecPos", "ElecNeg", "HydroFav", "StericUnfav", "ActiveHydrophobic", "ExploredShape"}.issubset(fields.keys())
