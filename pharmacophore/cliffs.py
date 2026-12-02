@@ -22,7 +22,6 @@ from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors
 
 from pharmacophore.constants import (
-    DEFAULT_CLASH_DIST,
     DEFAULT_FIELD_PADDING,
     DEFAULT_FIELD_SPACING,
     FIELD_COLORS,
@@ -1289,7 +1288,7 @@ class Cliffs:
         mode: str = "series",
         focus: Optional[Union[int, str]] = None,
         contact_cutoff: float = 4.5,
-        clash_dist: float = DEFAULT_CLASH_DIST,
+        clash_dist: float = 2.2,
         **field_kwargs,
     ) -> pd.DataFrame:
         """
@@ -1341,7 +1340,7 @@ class Cliffs:
             self._pli_contact_cache[clash_key] = self._pli.to_df(
                 mol_names=self.mol_names,
                 interactions=["HBDonor", "HBAcceptor", "PiStacking", "Cationic", "Anionic", "Hydrophobic", "Clash"],
-                count="binary",
+                count=False,
                 show_chain=True,
                 drop_empty=False,
                 clash_dist=clash_dist,
@@ -1812,7 +1811,7 @@ class Cliffs:
         )
         cb_layout = widgets.Layout(width="auto", margin="0 10px 0 0")
         cb_epos = widgets.Checkbox(value="ElecPos" in init_layers, description="ElecPos (Blue)", indent=False, layout=cb_layout)
-        cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (OrangeRed)", indent=False, layout=cb_layout)
+        cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (Red)", indent=False, layout=cb_layout)
         cb_hfav = widgets.Checkbox(value="HydroFav" in init_layers, description="HydroFav (Green)", indent=False, layout=cb_layout)
         cb_sunf = widgets.Checkbox(value="StericUnfav" in init_layers, description="StericUnfav (Gold)", indent=False, layout=cb_layout)
         cb_con = widgets.Checkbox(
