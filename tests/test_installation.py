@@ -76,12 +76,14 @@ def test_pli():
     df = pli.to_df()
     df_bin = pli.to_df(count=False)
     fig_2d = pli.draw(show=False)
+    fig_2d_circ = pli.draw(style="circles", show=False)
     fig_bar = pli.plot_barcode(show=False)
     plt.close("all")
     assert not df.empty
     assert list(df.columns[:2]) == ["name", "smiles"]
     assert set(df_bin.iloc[:, 2:].to_numpy().ravel().tolist()).issubset({0, 1})
     assert fig_2d is not None
+    assert fig_2d_circ is not None
     assert fig_bar is not None
 
 
