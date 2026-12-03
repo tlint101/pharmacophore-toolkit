@@ -42,9 +42,7 @@ exclude_patterns = ['**/.ipynb_checkpoints']
 autoclass_content = 'both'
 
 # mock import
-autodoc_mock_imports = [
-    'cairosvg'
-]
+autodoc_mock_imports = []
 
 source_suffix = {
     ".rst": "restructuredtext",
