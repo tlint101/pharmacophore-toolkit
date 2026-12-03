@@ -89,7 +89,7 @@ pharmacophore features.
 ### Similarity Map
 
 For funsies, a method to generate [Similarity Maps](https://jcheminf.biomedcentral.com/articles/10.1186/1758-2946-5-43)
-are also available. Final image generation requires Cairo installation. Additional information on how Similarity Maps
+are also available using RDKit's built-in Cairo drawer. Additional information on how Similarity Maps
 work can be found on
 the [RDKit blog](https://greglandrum.github.io/rdkit-blog/posts/2020-01-03-similarity-maps-with-new-drawing-code.html).
 
