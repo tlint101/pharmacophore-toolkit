@@ -24,6 +24,7 @@ from rdkit.Chem import rdDepictor
 from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Chem.Draw.MolDrawing import DrawingOptions
 from rdkit.Geometry import Point3D
+from tqdm import tqdm
 
 from pharmacophore.constants import (
     AMINO_ACID_ALIASES,
@@ -455,6 +456,7 @@ class PLI:
         count: bool = True,
         show_chain: Union[bool, str] = "auto",
         drop_empty: bool = True,
+        show_progress: bool = False,
         **cutoffs,
     ) -> pd.DataFrame:
         """
@@ -474,11 +476,14 @@ class PLI:
             chains appear in the pocket; True always appends; False omits).
         :param drop_empty: bool
             If True (default), omit interaction columns whose count is 0 across all rows.
+        :param show_progress: bool
+            If True, display a progress bar while calculating interactions across loaded ligands. Defaults to False.
         :param cutoffs: dict
             Optional geometric cutoff overrides: hbond_dist (3.5), hbond_angle (120.0), xbond_dist (3.5),
             xbond_donor_angle (120.0), xbond_acceptor_angle (90.0), hydrophobic_dist (4.0), ionic_dist (5.0),
             pi_stacking_dist (5.5), pi_face_dist (4.4), pi_face_angle (30.0), pi_edge_angle (60.0),
-            cation_pi_dist (6.0), cation_pi_angle (30.0), metal_dist (2.8), vdw_tolerance (0.0).
+            cation_pi_dist (6.0), cation_pi_angle (30.0), metal_dist (2.8), vdw_tolerance (0.0),
+            clash_dist (2.2).
         :return: pd.DataFrame
             DataFrame with 'name', 'smiles', and grouped <Interaction>_<RES><NUM> integer count columns.
         """
@@ -486,6 +491,9 @@ class PLI:
             raise TypeError(
                 f"count must be a bool (True for ligand-atom counts, False for binary 0/1), got {count!r}."
             )
+
+        if not isinstance(show_progress, bool):
+            raise TypeError(f"show_progress must be a bool, got {show_progress!r}.")
 
         if show_chain not in (True, False, "auto"):
             raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
@@ -556,7 +564,15 @@ class PLI:
         res_meta: dict[tuple, dict] = {}
         active_pairs: set[tuple[str, tuple]] = set()
 
-        for mol_name, entry in zip(names_list, self._ligand_entries):
+        ligand_iter = zip(names_list, self._ligand_entries)
+        if show_progress:
+            ligand_iter = tqdm(
+                ligand_iter,
+                total=len(self._ligand_entries),
+                desc="Calculating Interactions",
+            )
+
+        for mol_name, entry in ligand_iter:
             mol_full = entry["ligand"]
             mol_no_h = entry["ligand_no_h"]
             h2f = entry["heavy_to_full_idx"]
