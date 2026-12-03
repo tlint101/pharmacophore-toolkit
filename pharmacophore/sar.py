@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from typing import Optional, Union
 
-from pharmacophore.constants import is_hbond_acceptor_nitrogen, resolve_pml_output_paths
+from pharmacophore._utils import is_hbond_acceptor_nitrogen, resolve_pml_output_paths
 
 _CONCENTRATION_UNITS = frozenset({"nM", "uM", "µM", "mM"})
 

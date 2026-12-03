@@ -51,10 +51,13 @@ from pharmacophore.constants import (
     RESIDUE_PROPERTY_GROUPS,
     STANDARD_AMINO_ACIDS,
     WATER_RESIDUES,
+)
+from pharmacophore._utils import (
     color_convert,
     format_pymol_split_spheres_block,
     is_hbond_acceptor_nitrogen,
     resolve_pml_output_paths,
+    rgb_to_hex as _rgb_to_hex,
 )
 
 _POS_CHARGED_N_QUERY = Chem.MolFromSmarts("[#7;+;!$([N+]([O-]))]")
@@ -3813,11 +3816,6 @@ def _write_single_pli_pml(
 
     if verbose:
         print(f"Protein–ligand interaction script written to {savepath_str}.")
-
-
-def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
-    """Convert normalized (0..1) RGB tuple into a lowercase CSS hex color string."""
-    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(255 * c)))) for c in rgb[:3])
 
 
 def _prepare_view_payload(

@@ -24,8 +24,11 @@ from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors
 from pharmacophore.constants import (
     FIELD_COLORS,
     FIELD_HEX_COLORS,
+)
+from pharmacophore._utils import (
     color_convert,
     resolve_pml_output_paths,
+    rgb_to_hex,
     sanitize_pymol_name,
 )
 from pharmacophore.sar import _calculate_fingerprint, _to_pscale, _resolve_name_col
@@ -36,14 +39,6 @@ _EXPLORED_LAYERS = ("ExploredShape", "ExploredHydrophobic", "ExploredNeg", "Expl
 _ALL_FIELD_LAYERS = _CLIFF_LAYERS + _ACTIVE_LAYERS + _EXPLORED_LAYERS
 
 _MAX_GRID_VOXELS = 2_000_000
-
-
-def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
-    return "#{:02X}{:02X}{:02X}".format(
-        int(round(max(0.0, min(1.0, float(rgb[0]))) * 255)),
-        int(round(max(0.0, min(1.0, float(rgb[1]))) * 255)),
-        int(round(max(0.0, min(1.0, float(rgb[2]))) * 255)),
-    )
 
 
 def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[float, float, float]], dict[str, str]]:
@@ -59,7 +54,7 @@ def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[f
         else:
             rgb = tuple(float(c) for c in color_convert(val))
         rgb_map[key] = rgb
-        hex_map[key] = _rgb_to_hex(rgb)
+        hex_map[key] = rgb_to_hex(rgb, uppercase=True)
     return rgb_map, hex_map
 
 

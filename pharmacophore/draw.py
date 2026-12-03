@@ -15,7 +15,8 @@ from matplotlib.colors import LinearSegmentedColormap
 from typing import Optional, Union, Any
 from PIL import Image
 from collections import defaultdict
-from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS, color_convert
+from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
+from pharmacophore._utils import color_convert
 from pharmacophore import Pharmacophore
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, AllChem, Mol, rdFingerprintGenerator

@@ -13,6 +13,8 @@ from pharmacophore.constants import (
     feature_factory,
     FEATURES,
     FEATURE_COLORS,
+)
+from pharmacophore._utils import (
     color_convert,
     format_pymol_split_spheres_block,
     resolve_pml_output_paths,
