@@ -81,6 +81,11 @@ _DETAILED_COLUMNS = _SUMMARY_COLUMNS + [
     "protein_coords",
 ]
 
+#: Default Matplotlib ``(width, height)`` figure size in inches shared by ``PLI.draw()`` styles.
+DEFAULT_PLI_FIGSIZE = (7.5, 6.0)
+_PLI_MAX_RENDER_SCALE = 4.0
+_PLI_MAX_CANVAS_DIM = 6000
+
 
 class PLI:
     def __init__(
@@ -1295,8 +1300,8 @@ class PLI:
         color: Optional[dict] = None,
         dpi: int = 300,
         show: bool = True,
-        savefig: Optional[str] = None,
         figsize: Optional[tuple[float, float]] = None,
+        savefig: Optional[str] = None,
         **detect_kwargs,
     ):
         """
@@ -1326,14 +1331,18 @@ class PLI:
             ``{'HBond': '#1D4ED8'}``) or, when ``style='circles'``, residue property category (``'Hydrophobic'``,
             ``'Polar'``, ``'Charged_Pos'``, ``'Charged_Neg'``, ``'Glycine'``, ``'Water'``, ``'Metal'``).
         :param dpi: int
-            Output resolution in dots per inch when saving raster figures. Defaults to 300.
+            Output resolution in dots per inch applied to interactive/returned Matplotlib figures and saved
+            raster outputs. Embedded RDKit 2D chemistry is dynamically supersampled to match this DPI.
+            Defaults to ``300``.
         :param show: bool
             If True (default), calls plt.show() for inline display and returns None. If False, returns the
             Matplotlib Figure object.
+        :param figsize: Optional[tuple[float, float]]
+            Optional Matplotlib figure size ``(width, height)`` in inches, applied identically across both
+            ``'structures'`` and ``'circles'`` styles and preserved on display and export. Defaults to
+            ``(7.5, 6.0)``.
         :param savefig: Optional[str]
             Optional output file path (.png, .svg, or any Matplotlib-supported vector/raster format).
-        :param figsize: Optional[tuple[float, float]]
-            Optional Matplotlib figure size (width, height) in inches. Auto-scaled from layout dimensions when None.
         :param detect_kwargs: dict
             Optional keyword arguments forwarded to PLI._detect() (forces re-detection when supplied). By
             default, draw() shows H-bonds, hydrophobic contacts, and aromatic (pi-pi / cation-pi) interactions
@@ -1349,6 +1358,34 @@ class PLI:
 
         if show_chain not in (True, False, "auto"):
             raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+
+        if (
+            isinstance(dpi, bool)
+            or not isinstance(dpi, (int, float))
+            or not math.isfinite(float(dpi))
+            or float(dpi) <= 0
+        ):
+            raise ValueError(f"dpi must be a positive finite number, got {dpi!r}.")
+        dpi_val = int(dpi) if float(dpi).is_integer() else float(dpi)
+
+        if figsize is not None:
+            if (
+                not isinstance(figsize, (tuple, list))
+                or len(figsize) != 2
+                or any(
+                    isinstance(dim, bool)
+                    or not isinstance(dim, (int, float))
+                    or not math.isfinite(float(dim))
+                    or float(dim) <= 0
+                    for dim in figsize
+                )
+            ):
+                raise ValueError(
+                    f"figsize must be a (width, height) tuple of positive finite numbers, got {figsize!r}."
+                )
+            plot_figsize = (float(figsize[0]), float(figsize[1]))
+        else:
+            plot_figsize = DEFAULT_PLI_FIGSIZE
 
         self._select_ligand(mol)
         draw_include_ionic = bool(detect_kwargs.get("include_ionic", False))
@@ -1378,29 +1415,48 @@ class PLI:
                 legend=legend,
                 black_and_white=black_and_white,
                 color=color,
-                dpi=dpi,
+                dpi=dpi_val,
                 show=show,
                 savefig=savefig,
-                figsize=figsize,
+                figsize=plot_figsize,
             )
 
         palette = _resolve_color_palette(PLI_COLORS, color)
+        ax_pos, ax_w_in, ax_h_in = _resolve_pli_axes_box(plot_figsize)
+        target_aspect = ax_w_in / ax_h_in
 
         scene = self._layout_poseview_scene(
             include_chain=include_chain,
             black_and_white=black_and_white,
             records=draw_records,
+            target_figsize=plot_figsize,
+            target_dpi=dpi_val,
         )
 
         w, h = scene["canvas_size"]
         bond_px = scene["bond_pixel_length"]
-        if figsize is None:
-            figsize = (w / 120.0, h / 120.0)
 
-        fig, ax = plt.subplots(figsize=figsize, dpi=150)
+        fig, ax = plt.subplots(figsize=plot_figsize, dpi=dpi_val)
         fig.patch.set_facecolor("white")
         ax.set_facecolor("white")
-        ax.imshow(scene["image"], extent=(0.0, float(w), float(h), 0.0), interpolation="bilinear")
+        ax.set_position(ax_pos)
+        ax.add_patch(
+            patches.Rectangle(
+                (0.0, 0.0),
+                1.0,
+                1.0,
+                transform=ax.transAxes,
+                facecolor="white",
+                edgecolor="none",
+                zorder=0,
+            )
+        )
+        ax.imshow(
+            scene["image"],
+            extent=(0.0, float(w), float(h), 0.0),
+            interpolation="antialiased",
+            zorder=1,
+        )
 
         x_min, x_max = 0.0, float(w)
         y_min, y_max = 0.0, float(h)
@@ -1506,16 +1562,47 @@ class PLI:
                 zorder=6,
             )
             est_w, est_h = patch_info["label_box_size"]
-            if ha == "left":
-                bx0, bx1 = lx - 8.0, lx + est_w + 10.0
-            elif ha == "right":
-                bx0, bx1 = lx - est_w - 10.0, lx + 8.0
-            else:
-                bx0, bx1 = lx - 0.5 * est_w - 8.0, lx + 0.5 * est_w + 8.0
+            init_x0, init_x1, init_y0, init_y1 = _pad_bounds_to_aspect(
+                x_min, x_max, y_min, y_max, target_aspect
+            )
+            px_per_pt = (init_x1 - init_x0) / max(ax_w_in * 72.0, 1.0)
+            bx0, bx1, by0, by1 = _hydro_label_bounds(
+                lx, ly, ha, labels, est_w, est_h, px_per_pt
+            )
             x_min = min(x_min, bx0)
             x_max = max(x_max, bx1)
-            y_min = min(y_min, ly - 0.5 * est_h - 10.0)
-            y_max = max(y_max, ly + 0.5 * est_h + 10.0)
+            y_min = min(y_min, by0)
+            y_max = max(y_max, by1)
+
+        x_min, x_max, y_min, y_max = _pad_bounds_to_aspect(
+            x_min, x_max, y_min, y_max, target_aspect
+        )
+        # Re-verify physical hydrophobic text boxes against final padded scale
+        if scene["hydrophobic_patches"]:
+            final_px_per_pt = (x_max - x_min) / max(ax_w_in * 72.0, 1.0)
+            expanded = False
+            for patch_info in scene["hydrophobic_patches"]:
+                lx, ly = patch_info["label_pos"]
+                est_w, est_h = patch_info["label_box_size"]
+                bx0, bx1, by0, by1 = _hydro_label_bounds(
+                    lx,
+                    ly,
+                    patch_info["label_ha"],
+                    patch_info["labels"],
+                    est_w,
+                    est_h,
+                    final_px_per_pt,
+                )
+                if bx0 < x_min or bx1 > x_max or by0 < y_min or by1 > y_max:
+                    x_min = min(x_min, bx0)
+                    x_max = max(x_max, bx1)
+                    y_min = min(y_min, by0)
+                    y_max = max(y_max, by1)
+                    expanded = True
+            if expanded:
+                x_min, x_max, y_min, y_max = _pad_bounds_to_aspect(
+                    x_min, x_max, y_min, y_max, target_aspect
+                )
 
         ax.set_xlim(x_min, x_max)
         ax.set_ylim(y_max, y_min)
@@ -1525,7 +1612,9 @@ class PLI:
         if legend and present_types:
             _draw_pli_legend(ax, present_types, palette)
 
-        return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi, show=show)
+        return _finalize_matplotlib_figure(
+            fig, savefig=savefig, dpi=dpi_val, show=show, tight_bbox=False
+        )
 
     def _draw_circle_diagram(
         self,
@@ -1536,12 +1625,20 @@ class PLI:
         legend: bool,
         black_and_white: bool,
         color: Optional[dict],
-        dpi: int,
+        dpi: Union[int, float],
         show: bool,
         savefig: Optional[str],
         figsize: Optional[tuple[float, float]],
     ):
         """Render the schematic residue-circle 2D interaction diagram (style='circles')."""
+        plot_figsize = (
+            DEFAULT_PLI_FIGSIZE
+            if figsize is None
+            else (float(figsize[0]), float(figsize[1]))
+        )
+        ax_pos, ax_w_in, ax_h_in = _resolve_pli_axes_box(plot_figsize)
+        target_aspect = ax_w_in / ax_h_in
+
         res_palette, conn_palette = _resolve_circle_palettes(color)
         scene = self._layout_circle_scene(
             include_chain=include_chain,
@@ -1602,6 +1699,33 @@ class PLI:
             else []
         )
 
+        # Apply a gentle minimum data-span floor so compact ligands keep balanced proportions on the shared figsize
+        min_span_w = 12.0 * bond_px
+        min_span_h = 9.6 * bond_px
+        if (x_max - x_min) < min_span_w:
+            cx_mid = 0.5 * (x_min + x_max)
+            x_min = cx_mid - 0.5 * min_span_w
+            x_max = cx_mid + 0.5 * min_span_w
+        if (y_max - y_min) < min_span_h:
+            cy_mid = 0.5 * (y_min + y_max)
+            y_min = cy_mid - 0.5 * min_span_h
+            y_max = cy_mid + 0.5 * min_span_h
+
+        # Ensure hydrophobic text labels fit inside bounds at the physical target figsize
+        if hydro_patches:
+            p0, p1, q0, q1 = _pad_bounds_to_aspect(x_min, x_max, y_min, y_max, target_aspect)
+            px_per_pt = (p1 - p0) / max(ax_w_in * 72.0, 1.0)
+            for patch_info in hydro_patches:
+                lx, ly = patch_info["label_pos"]
+                est_w, est_h = patch_info["label_box_size"]
+                bx0, bx1, by0, by1 = _hydro_label_bounds(
+                    lx, ly, patch_info["label_ha"], patch_info["labels"], est_w, est_h, px_per_pt
+                )
+                x_min = min(x_min, bx0)
+                x_max = max(x_max, bx1)
+                y_min = min(y_min, by0)
+                y_max = max(y_max, by1)
+
         # Expand bounds cleanly if upper-right vertical legend would overlap circles, splines, labels, or ligand
         if legend_handles:
             n_leg = len(legend_handles)
@@ -1617,6 +1741,8 @@ class PLI:
             atom_pad = 0.50 * bond_px
             for ax_px, ay_px in scene["atom_pixels"].values():
                 obs_boxes.append((ax_px - atom_pad, ax_px + atom_pad, ay_px - atom_pad, ay_px + atom_pad))
+            p0, p1, _, _ = _pad_bounds_to_aspect(x_min, x_max, y_min, y_max, target_aspect)
+            obs_px_per_pt = (p1 - p0) / max(ax_w_in * 72.0, 1.0)
             for patch_info in hydro_patches:
                 for arc_pts in patch_info["arcs"]:
                     if len(arc_pts) < 2:
@@ -1631,60 +1757,109 @@ class PLI:
                         )
                     )
                 lx, ly = patch_info["label_pos"]
-                ha = patch_info["label_ha"]
                 est_w, est_h = patch_info["label_box_size"]
-                if ha == "left":
-                    bx0, bx1 = lx - 8.0, lx + est_w + 10.0
-                elif ha == "right":
-                    bx0, bx1 = lx - est_w - 10.0, lx + 8.0
-                else:
-                    bx0, bx1 = lx - 0.5 * est_w - 8.0, lx + 0.5 * est_w + 8.0
-                obs_boxes.append((bx0, bx1, ly - 0.5 * est_h - 10.0, ly + 0.5 * est_h + 10.0))
+                obs_boxes.append(
+                    _hydro_label_bounds(
+                        lx,
+                        ly,
+                        patch_info["label_ha"],
+                        patch_info["labels"],
+                        est_w,
+                        est_h,
+                        obs_px_per_pt,
+                    )
+                )
 
-            for _ in range(2):
-                cur_w = max(x_max - x_min, 200.0)
-                cur_h = max(y_max - y_min, 200.0)
-                if figsize is None:
-                    est_w = float(np.clip(cur_w / 115.0, 5.2, 13.5))
-                    est_h = float(np.clip(cur_h / 115.0, 4.4, 13.5))
-                else:
-                    est_w, est_h = float(figsize[0]), float(figsize[1])
-                px_per_in = max(cur_w / max(est_w * 0.775, 1.0), cur_h / max(est_h * 0.77, 1.0))
+            for _ in range(3):
+                cur_x0, cur_x1, cur_y0, cur_y1 = _pad_bounds_to_aspect(
+                    x_min, x_max, y_min, y_max, target_aspect
+                )
+                px_per_in = max((cur_x1 - cur_x0) / max(ax_w_in, 1e-3), (cur_y1 - cur_y0) / max(ax_h_in, 1e-3))
                 leg_w_px = leg_w_in * px_per_in
                 leg_h_px = leg_h_in * px_per_in
 
                 intruding = [
                     box
                     for box in obs_boxes
-                    if box[1] > (x_max - leg_w_px) and box[2] < (y_min + leg_h_px)
+                    if box[1] > (cur_x1 - leg_w_px) and box[2] < (cur_y0 + leg_h_px)
                 ]
                 if not intruding:
                     break
-                top_band_max_x = max(box[1] for box in obs_boxes if box[2] < (y_min + leg_h_px))
-                right_band_min_y = min(box[2] for box in obs_boxes if box[1] > (x_max - leg_w_px))
-                dx_needed = max(0.0, top_band_max_x + leg_w_px + 0.28 * bond_px - x_max)
-                dy_needed = max(0.0, y_min - (right_band_min_y - leg_h_px - 0.28 * bond_px))
+                top_band_max_x = max(box[1] for box in obs_boxes if box[2] < (cur_y0 + leg_h_px))
+                right_band_min_y = min(box[2] for box in obs_boxes if box[1] > (cur_x1 - leg_w_px))
+                dx_needed = max(0.0, top_band_max_x + leg_w_px + 0.28 * bond_px - cur_x1)
+                dy_needed = max(0.0, cur_y0 - (right_band_min_y - leg_h_px - 0.28 * bond_px))
                 if dx_needed <= 1.35 * dy_needed:
-                    x_max += dx_needed
+                    x_max = max(x_max, cur_x1 + dx_needed)
                 else:
-                    y_min -= dy_needed
+                    y_min = min(y_min, cur_y0 - dy_needed)
 
-        span_w = max(x_max - x_min, 200.0)
-        span_h = max(y_max - y_min, 200.0)
+        x_min, x_max, y_min, y_max = _pad_bounds_to_aspect(
+            x_min, x_max, y_min, y_max, target_aspect
+        )
+        if hydro_patches:
+            final_px_per_pt = (x_max - x_min) / max(ax_w_in * 72.0, 1.0)
+            expanded = False
+            for patch_info in hydro_patches:
+                lx, ly = patch_info["label_pos"]
+                est_w, est_h = patch_info["label_box_size"]
+                bx0, bx1, by0, by1 = _hydro_label_bounds(
+                    lx,
+                    ly,
+                    patch_info["label_ha"],
+                    patch_info["labels"],
+                    est_w,
+                    est_h,
+                    final_px_per_pt,
+                )
+                if bx0 < x_min or bx1 > x_max or by0 < y_min or by1 > y_max:
+                    x_min = min(x_min, bx0)
+                    x_max = max(x_max, bx1)
+                    y_min = min(y_min, by0)
+                    y_max = max(y_max, by1)
+                    expanded = True
+            if expanded:
+                x_min, x_max, y_min, y_max = _pad_bounds_to_aspect(
+                    x_min, x_max, y_min, y_max, target_aspect
+                )
 
-        if figsize is None:
-            figsize = (
-                float(np.clip(span_w / 115.0, 5.2, 13.5)),
-                float(np.clip(span_h / 115.0, 4.4, 13.5)),
+        span_w = max(x_max - x_min, 1e-6)
+        span_h = max(y_max - y_min, 1e-6)
+        render_scale = _compute_rdkit_render_scale(
+            lig_w, lig_h, span_w, span_h, ax_w_in, ax_h_in, dpi
+        )
+        if render_scale > 1.0 + 1e-3:
+            lig_image, _, _ = _render_rdkit_cairo(
+                scene["mol_2d"],
+                (lig_w, lig_h),
+                padding=0.20,
+                bond_line_width=2.1,
+                render_scale=render_scale,
+                transparent_bg=True,
+                black_and_white=black_and_white,
             )
+        else:
+            lig_image = scene["image"]
 
-        fig, ax = plt.subplots(figsize=figsize, dpi=150)
+        fig, ax = plt.subplots(figsize=plot_figsize, dpi=dpi)
         fig.patch.set_facecolor("white")
         ax.set_facecolor("white")
+        ax.set_position(ax_pos)
+        ax.add_patch(
+            patches.Rectangle(
+                (0.0, 0.0),
+                1.0,
+                1.0,
+                transform=ax.transAxes,
+                facecolor="white",
+                edgecolor="none",
+                zorder=0,
+            )
+        )
         ax.imshow(
-            scene["image"],
+            lig_image,
             extent=(0.0, float(lig_w), float(lig_h), 0.0),
-            interpolation="bilinear",
+            interpolation="antialiased",
             zorder=3,
         )
 
@@ -1719,11 +1894,15 @@ class PLI:
                 zorder=6,
             )
 
+        pt_per_data = (72.0 * ax_w_in) / span_w
         for circ in scene["circles"]:
             prop = circ["property_group"]
             fill_rgb, border_rgb = res_palette.get(prop, PLI_RESIDUE_COLORS["Polar"])
             cx, cy = circ["center"]
             r_badge = circ["radius"]
+            circ_fontsize = _compute_circle_label_fontsize(
+                circ["label"], 2.0 * r_badge * pt_per_data
+            )
             ax.add_patch(
                 patches.Circle(
                     (cx, cy),
@@ -1740,7 +1919,7 @@ class PLI:
                 circ["label"],
                 ha="center",
                 va="center",
-                fontsize=circ["fontsize"],
+                fontsize=circ_fontsize,
                 fontweight="bold",
                 color="#1E293B",
                 linespacing=1.10,
@@ -1878,13 +2057,16 @@ class PLI:
                 conn_palette=conn_palette,
             )
 
-        return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi, show=show)
+        return _finalize_matplotlib_figure(
+            fig, savefig=savefig, dpi=dpi, show=show, tight_bbox=False
+        )
 
     def _layout_circle_scene(
         self,
         include_chain: bool = True,
         black_and_white: bool = False,
         records: Optional[list[dict]] = None,
+        render_scale: float = 1.0,
     ) -> dict:
         """
         Render the heavy-atom ligand on a transparent Cairo canvas, deduplicate interacting residues to
@@ -1920,23 +2102,15 @@ class PLI:
         lig_w = int(np.clip(math.ceil(span_2d_x * px_per_unit / (1.0 - 2.0 * lig_pad)), 380, 1400))
         lig_h = int(np.clip(math.ceil(span_2d_y * px_per_unit / (1.0 - 2.0 * lig_pad)), 380, 1400))
 
-        drawer = rdMolDraw2D.MolDraw2DCairo(lig_w, lig_h)
-        opts = drawer.drawOptions()
-        opts.padding = lig_pad
-        opts.bondLineWidth = 2.1
-        opts.setBackgroundColour((1.0, 1.0, 1.0, 0.0))
-        if black_and_white:
-            opts.updateAtomPalette({k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()})
-
-        drawer.DrawMolecule(mol_2d)
-        drawer.FinishDrawing()
-        png_bytes = drawer.GetDrawingText()
-        image = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGBA"))
-
-        atom_pixels: dict[int, tuple[float, float]] = {}
-        for idx in range(n_lig):
-            pt = drawer.GetDrawCoords(Point2D(float(lig_pts_2d[idx, 0]), float(lig_pts_2d[idx, 1])))
-            atom_pixels[idx] = (float(pt.x), float(pt.y))
+        image, atom_pixels, _ = _render_rdkit_cairo(
+            mol_2d,
+            (lig_w, lig_h),
+            padding=lig_pad,
+            bond_line_width=2.1,
+            render_scale=render_scale,
+            transparent_bg=True,
+            black_and_white=black_and_white,
+        )
 
         lig_pts_px = (
             np.array([atom_pixels[i] for i in range(n_lig)], dtype=float)
@@ -2316,6 +2490,9 @@ class PLI:
         include_chain: bool = True,
         black_and_white: bool = False,
         records: Optional[list[dict]] = None,
+        target_figsize: Optional[tuple[float, float]] = None,
+        target_dpi: Optional[Union[int, float]] = None,
+        render_scale: Optional[float] = None,
     ) -> dict:
         """
         Build a crossing-free 2D protein-ligand interaction multi-fragment scene (ligand + surrounding 2D residue
@@ -2581,24 +2758,36 @@ class PLI:
         width = int(np.clip((max_x - min_x) * px_per_unit / (1.0 - 2.0 * padding), 900, 1650))
         height = int(np.clip((max_y - min_y) * px_per_unit / (1.0 - 2.0 * padding), 680, 1400))
 
-        drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
-        opts = drawer.drawOptions()
-        opts.padding = padding
-        opts.bondLineWidth = 2.1
-        if black_and_white:
-            opts.updateAtomPalette({k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()})
+        if render_scale is None:
+            if target_figsize is not None and target_dpi is not None:
+                _, ax_w_in, ax_h_in = _resolve_pli_axes_box(target_figsize)
+                pad_x0, pad_x1, pad_y0, pad_y1 = _pad_bounds_to_aspect(
+                    0.0, float(width), 0.0, float(height), ax_w_in / ax_h_in
+                )
+                eff_scale = _compute_rdkit_render_scale(
+                    width,
+                    height,
+                    pad_x1 - pad_x0,
+                    pad_y1 - pad_y0,
+                    ax_w_in,
+                    ax_h_in,
+                    target_dpi,
+                )
+            else:
+                eff_scale = 1.0
         else:
-            opts.updateAtomPalette({0: (0.0, 0.0, 0.0), 1: (0.0, 0.0, 0.0)})
+            eff_scale = float(render_scale)
 
-        drawer.DrawMolecule(combo_mol)
-        drawer.FinishDrawing()
-        png_bytes = drawer.GetDrawingText()
-        image = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGBA"))
-
-        atom_pixels: dict[int, tuple[float, float]] = {}
-        for idx in range(combo_mol.GetNumAtoms()):
-            pt = drawer.GetDrawCoords(idx)
-            atom_pixels[idx] = (float(pt.x), float(pt.y))
+        image, atom_pixels, _ = _render_rdkit_cairo(
+            combo_mol,
+            (width, height),
+            padding=padding,
+            bond_line_width=2.1,
+            render_scale=eff_scale,
+            transparent_bg=False,
+            black_and_white=black_and_white,
+            atom_palette=None if black_and_white else {0: (0.0, 0.0, 0.0), 1: (0.0, 0.0, 0.0)},
+        )
 
         lig_bond_px = [
             float(
@@ -3648,11 +3837,160 @@ def _resolve_color_palette(base_palette: dict, color: Optional[dict]) -> dict[st
     return palette
 
 
+def _resolve_pli_axes_box(
+    figsize: tuple[float, float],
+) -> tuple[list[float], float, float]:
+    """Return Matplotlib axes [left, bottom, width, height] fractions and usable (ax_w_in, ax_h_in) inches."""
+    fig_w, fig_h = float(figsize[0]), float(figsize[1])
+    margin_in = min(0.1, 0.05 * min(fig_w, fig_h))
+    ax_w_in = max(fig_w - 2.0 * margin_in, 1e-3)
+    ax_h_in = max(fig_h - 2.0 * margin_in, 1e-3)
+    return (
+        [margin_in / fig_w, margin_in / fig_h, ax_w_in / fig_w, ax_h_in / fig_h],
+        ax_w_in,
+        ax_h_in,
+    )
+
+
+def _pad_bounds_to_aspect(
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    target_aspect: float,
+) -> tuple[float, float, float, float]:
+    """Symmetrically expand x or y bounds so (x_max - x_min) / (y_max - y_min) matches target_aspect."""
+    span_w = max(float(x_max) - float(x_min), 1e-6)
+    span_h = max(float(y_max) - float(y_min), 1e-6)
+    aspect = max(float(target_aspect), 1e-6)
+    cur_aspect = span_w / span_h
+    if cur_aspect < aspect:
+        pad_x = 0.5 * (span_h * aspect - span_w)
+        x_min -= pad_x
+        x_max += pad_x
+    elif cur_aspect > aspect:
+        pad_y = 0.5 * (span_w / aspect - span_h)
+        y_min -= pad_y
+        y_max += pad_y
+    return float(x_min), float(x_max), float(y_min), float(y_max)
+
+
+def _hydro_label_bounds(
+    lx: float,
+    ly: float,
+    ha: str,
+    labels: list[str],
+    est_w: float,
+    est_h: float,
+    px_per_pt: float,
+) -> tuple[float, float, float, float]:
+    """Return data-coordinate bounding box (bx0, bx1, by0, by1) enclosing a 9.5 pt hydrophobic label."""
+    max_chars = max((len(s) for s in labels), default=1)
+    n_lines = max(len(labels), 1)
+    phys_w = max_chars * 0.65 * 9.5 * px_per_pt + 6.0 * px_per_pt
+    phys_h = n_lines * 1.30 * 9.5 * px_per_pt + 4.0 * px_per_pt
+    box_w = max(float(est_w), phys_w)
+    box_h = max(float(est_h), phys_h)
+    if ha == "left":
+        bx0, bx1 = lx - 8.0, lx + box_w + 10.0
+    elif ha == "right":
+        bx0, bx1 = lx - box_w - 10.0, lx + 8.0
+    else:
+        bx0, bx1 = lx - 0.5 * box_w - 8.0, lx + 0.5 * box_w + 8.0
+    by0 = ly - 0.5 * box_h - 10.0
+    by1 = ly + 0.5 * box_h + 10.0
+    return float(bx0), float(bx1), float(by0), float(by1)
+
+
+def _compute_rdkit_render_scale(
+    canvas_w: int,
+    canvas_h: int,
+    span_w: float,
+    span_h: float,
+    ax_w_in: float,
+    ax_h_in: float,
+    dpi: Union[int, float],
+) -> float:
+    """
+    Compute the Cairo supersampling factor s >= 1.0 needed so an embedded RDKit raster achieves >= 1:1
+    native pixel density at (ax_w_in, ax_h_in, dpi), bounded by safety caps.
+    """
+    px_per_data = min(
+        (float(ax_w_in) * float(dpi)) / max(float(span_w), 1e-6),
+        (float(ax_h_in) * float(dpi)) / max(float(span_h), 1e-6),
+    )
+    max_dim_scale = _PLI_MAX_CANVAS_DIM / max(float(canvas_w), float(canvas_h), 1.0)
+    scale_cap = max(1.0, min(_PLI_MAX_RENDER_SCALE, max_dim_scale))
+    return float(np.clip(px_per_data, 1.0, scale_cap))
+
+
+def _render_rdkit_cairo(
+    mol: Chem.Mol,
+    logical_size: tuple[int, int],
+    padding: float,
+    bond_line_width: float = 2.1,
+    render_scale: float = 1.0,
+    transparent_bg: bool = False,
+    black_and_white: bool = False,
+    atom_palette: Optional[dict] = None,
+) -> tuple[np.ndarray, dict[int, tuple[float, float]], float]:
+    """
+    Render a 2D RDKit molecule on a MolDraw2DCairo surface supersampled by render_scale and return
+    (rgba_image, atom_pixels_in_logical_coords, effective_scale).
+    """
+    w, h = int(logical_size[0]), int(logical_size[1])
+    max_dim_scale = _PLI_MAX_CANVAS_DIM / max(float(w), float(h), 1.0)
+    scale_cap = max(1.0, min(_PLI_MAX_RENDER_SCALE, max_dim_scale))
+    s = float(np.clip(float(render_scale), 1.0, scale_cap))
+    px_w = max(1, int(round(w * s)))
+    px_h = max(1, int(round(h * s)))
+    sx = px_w / float(w)
+    sy = px_h / float(h)
+    eff_s = 0.5 * (sx + sy)
+
+    drawer = rdMolDraw2D.MolDraw2DCairo(px_w, px_h)
+    opts = drawer.drawOptions()
+    opts.padding = float(padding)
+    opts.bondLineWidth = float(bond_line_width) * eff_s
+    if eff_s > 1.0 + 1e-6:
+        opts.maxFontSize = -1
+        opts.minFontSize = max(6, int(round(6 * eff_s)))
+    if transparent_bg:
+        opts.setBackgroundColour((1.0, 1.0, 1.0, 0.0))
+    if black_and_white:
+        opts.updateAtomPalette({k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()})
+    elif atom_palette is not None:
+        opts.updateAtomPalette(atom_palette)
+
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    png_bytes = drawer.GetDrawingText()
+    image = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGBA"))
+
+    atom_pixels: dict[int, tuple[float, float]] = {}
+    for idx in range(mol.GetNumAtoms()):
+        pt = drawer.GetDrawCoords(idx)
+        atom_pixels[idx] = (float(pt.x) / sx, float(pt.y) / sy)
+
+    return image, atom_pixels, eff_s
+
+
+def _compute_circle_label_fontsize(label: str, diam_pt: float) -> float:
+    """Scale bold residue-circle label fontsize to target ~65-75% circle width fill."""
+    lines = label.split("\n")
+    n_lines = max(len(lines), 1)
+    max_chars = max((len(line) for line in lines), default=3)
+    f_width = (0.70 * float(diam_pt)) / max(max_chars * 0.72, 1.0)
+    f_height = (0.54 * float(diam_pt)) / (2.20 if n_lines >= 2 else 1.15)
+    return float(np.clip(min(f_width, f_height), 5.0, 14.0))
+
+
 def _finalize_matplotlib_figure(
     fig,
     savefig: Optional[str],
-    dpi: int,
+    dpi: Union[int, float],
     show: bool,
+    tight_bbox: bool = True,
 ):
     """Save a Matplotlib figure when savefig is set and either display or return it."""
     if savefig is not None:
@@ -3662,7 +4000,11 @@ def _finalize_matplotlib_figure(
         parent_dir = os.path.dirname(savefig_str)
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
-        fig.savefig(savefig_str, dpi=dpi, bbox_inches="tight", pad_inches=0.1, facecolor="white")
+        save_kwargs = {"dpi": dpi, "facecolor": "white"}
+        if tight_bbox:
+            save_kwargs["bbox_inches"] = "tight"
+            save_kwargs["pad_inches"] = 0.1
+        fig.savefig(savefig_str, **save_kwargs)
 
     if show:
         plt.show()
