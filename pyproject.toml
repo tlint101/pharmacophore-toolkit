@@ -1,6 +1,6 @@
 [project]
 name = "pharmacophore-toolkit"
-version = "1.4.0"
+version = "1.4.1"
 description = "A simple pharmacophore modeling toolkit"
 authors = [{ name = "Tony Eight Lin", email = "tonyelin@tmu.edu.tw" }]
 requires-python = ">=3.11"
