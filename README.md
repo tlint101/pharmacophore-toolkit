@@ -124,7 +124,6 @@ If you find this helpful in your work, consider a citation:
 @software{lin_pharmacophore_toolkit,
   author  = {Lin, Tony Eight},
   title   = {Pharmacophore-Toolkit: Generate Simple Pharmacophore Models with RDKit},
-  year    = {2023},
   version = {X.X.X},
   url     = {https://github.com/tlint101/pharmacophore-toolkit}
 }
