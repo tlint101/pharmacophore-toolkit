@@ -123,33 +123,61 @@ def _build_shared_grid(
     return mins, shape, float(spacing)
 
 
-def _compute_charges_and_lipophilicity(mol: Chem.Mol) -> tuple[Chem.Mol, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _ensure_complete_hs(mol: Chem.Mol) -> Chem.Mol:
+    """Return a copy of ``mol`` with any missing implicit hydrogens added in 3D."""
+    mol_copy = Chem.Mol(mol)
+    if any(a.GetNumImplicitHs() > 0 for a in mol_copy.GetAtoms()):
+        return Chem.AddHs(mol_copy, addCoords=True)
+    return mol_copy
+
+
+def _mmff94_charges(mol_h: Chem.Mol) -> Optional[np.ndarray]:
+    """Return finite MMFF94 partial charges for ``mol_h``, or ``None`` if unavailable."""
+    try:
+        mmff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
+        if mmff_props is None:
+            return None
+        n_all = mol_h.GetNumAtoms()
+        raw_q = [float(mmff_props.GetMMFFPartialCharge(i)) for i in range(n_all)]
+        if all(math.isfinite(v) for v in raw_q):
+            return np.array(raw_q, dtype=np.float64)
+        return None
+    except Exception:
+        return None
+
+
+def _compute_charges_and_lipophilicity(
+    mol: Chem.Mol,
+    charge_method: str = "auto",
+) -> tuple[Chem.Mol, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Compute MMFF94 (Gasteiger fallback) atomic partial charges and Wildman-Crippen group logP.
+    Compute MMFF94 / Gasteiger atomic partial charges and Wildman-Crippen group logP.
 
     Returns ``(mol_h, pos_all, q_all, rvdw_all, pos_heavy, rvdw_heavy, signed_logp_weights)``.
     """
-    mol_copy = Chem.Mol(mol)
-    has_h = any(a.GetAtomicNum() == 1 for a in mol_copy.GetAtoms())
-    if has_h:
-        mol_h = mol_copy
-    else:
-        mol_h = Chem.AddHs(mol_copy, addCoords=True)
+    if not isinstance(charge_method, str) or charge_method.lower() not in ("auto", "mmff", "gasteiger"):
+        raise ValueError(
+            f"Unsupported charge_method={charge_method!r}. Expected 'auto', 'mmff', or 'gasteiger'."
+        )
+    method = charge_method.lower()
+
+    mol_h = _ensure_complete_hs(mol)
 
     n_all = mol_h.GetNumAtoms()
-    charges = np.zeros(n_all, dtype=np.float64)
-    mmff_ok = False
-    try:
-        mmff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
-        if mmff_props is not None:
-            raw_q = [float(mmff_props.GetMMFFPartialCharge(i)) for i in range(n_all)]
-            if all(math.isfinite(v) for v in raw_q):
-                charges = np.array(raw_q, dtype=np.float64)
-                mmff_ok = True
-    except Exception:
-        mmff_ok = False
-
-    if not mmff_ok:
+    charges = _mmff94_charges(mol_h) if method in ("auto", "mmff") else None
+    if charges is None:
+        if method == "mmff":
+            mol_name = (
+                mol_h.GetProp("_Name").strip()
+                if mol_h.HasProp("_Name") and mol_h.GetProp("_Name").strip()
+                else "molecule"
+            )
+            warnings.warn(
+                f"MMFF94 partial charges unavailable for {mol_name!r}; falling back to Gasteiger charges.",
+                UserWarning,
+                stacklevel=2,
+            )
+        charges = np.zeros(n_all, dtype=np.float64)
         AllChem.ComputeGasteigerCharges(mol_h)
         for i in range(n_all):
             atom = mol_h.GetAtomWithIdx(i)
@@ -236,11 +264,14 @@ def _compute_molecule_fields(
     shape: tuple[int, int, int],
     spacing: float,
     smooth_sigma: float = 0.50,
+    charge_method: str = "auto",
 ) -> dict[str, np.ndarray]:
     """
     Compute 3D outer-shell electrostatic, compact hydrophobic, and smooth vdW shape grids for one molecule.
     """
-    _, pos_all, charges, rvdw_all, pos_heavy, _, lip_weights = _compute_charges_and_lipophilicity(mol)
+    _, pos_all, charges, rvdw_all, pos_heavy, _, lip_weights = _compute_charges_and_lipophilicity(
+        mol, charge_method=charge_method
+    )
     nx, ny, nz = shape
     xs = origin[0] + np.arange(nx, dtype=np.float64) * spacing
     ys = origin[1] + np.arange(ny, dtype=np.float64) * spacing
@@ -803,6 +834,7 @@ class Cliffs:
         # Lazy caches
         self.origin: Optional[np.ndarray] = None
         self.grid_shape: Optional[tuple[int, int, int]] = None
+        self._charge_method: str = "mmff"
         self._mol_fields: Optional[list[dict[str, np.ndarray]]] = None
         self._protein_occ_grid: Optional[np.ndarray] = None
         self._sim_cache: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -828,12 +860,33 @@ class Cliffs:
     def _ensure_mol_fields(self) -> None:
         if self._mol_fields is not None:
             return
+        mols_h = [_ensure_complete_hs(m) for m in self.mols]
+        failed_names = [
+            nm for nm, mh in zip(self.mol_names, mols_h) if _mmff94_charges(mh) is None
+        ]
+        if failed_names:
+            self._charge_method = "gasteiger"
+            warnings.warn(
+                "MMFF94 partial charges unavailable for "
+                f"{', '.join(repr(n) for n in failed_names)}; using Gasteiger charges "
+                "consistently for all molecules in the series.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            self._charge_method = "mmff"
         self.origin, self.grid_shape, self.spacing = _build_shared_grid(
-            self.mols, spacing=self.spacing, padding=self.padding
+            mols_h, spacing=self.spacing, padding=self.padding
         )
         self._mol_fields = [
-            _compute_molecule_fields(m, self.origin, self.grid_shape, self.spacing)
-            for m in self.mols
+            _compute_molecule_fields(
+                mh,
+                self.origin,
+                self.grid_shape,
+                self.spacing,
+                charge_method=self._charge_method,
+            )
+            for mh in mols_h
         ]
         if self.protein_path is not None and len(self._prot_coords) > 0:
             self._protein_occ_grid = _compute_protein_occupancy_grid(
@@ -1278,7 +1331,13 @@ class Cliffs:
             for nm, qm in zip(q_names, q_mols):
                 if qm.GetNumConformers() == 0:
                     raise ValueError(f"Query molecule {nm!r} has no 3D conformer.")
-                qf = _compute_molecule_fields(qm, self.origin, self.grid_shape, self.spacing)
+                qf = _compute_molecule_fields(
+                    qm,
+                    self.origin,
+                    self.grid_shape,
+                    self.spacing,
+                    charge_method=self._charge_method,
+                )
                 qs = qf["shape"]
                 qh = qf["hydrophobic"]
                 qe = np.abs(qf["electrostatic"])
