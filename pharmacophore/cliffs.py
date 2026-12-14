@@ -1312,19 +1312,24 @@ class Cliffs:
 
     def novelty_scores(
         self,
-        query_mols: Optional[Union[str, os.PathLike, list[Chem.Mol], tuple[Chem.Mol, ...]]] = None,
-        mol_names: Optional[list[str]] = None,
+        query_mols: Optional[Union[Chem.Mol, str, os.PathLike, list[Chem.Mol], tuple[Chem.Mol, ...]]] = None,
+        mol_names: Optional[Union[str, list[str]]] = None,
     ) -> pd.DataFrame:
         """
-        Quantify how much 3D shape, hydrophobic, and electrostatic volume extends outside
-        the already-explored series envelope.
+        Quantify how much 3D shape, hydrophobic, and sign-aware electrostatic volume extends
+        outside the already-explored series envelope.
 
         When ``query_mols=None``, evaluates each series compound using a leave-one-out envelope
-        built from the remaining compounds in the dataset.
-        :param query_mols: Optional[Union[str, os.PathLike, list[Chem.Mol], tuple[Chem.Mol, ...]]]
-            Optional new aligned 3D molecule(s) to score against the full series envelope.
-        :param mol_names: Optional[list[str]]
-            Optional display names corresponding to ``query_mols``.
+        built from the remaining compounds in the dataset. When ``query_mols`` extend beyond the
+        training bounding box, the evaluation grid is expanded by integer voxel multiples with
+        zero-padded reference envelopes so out-of-box regions are never truncated.
+
+        :param query_mols: Optional[Union[Chem.Mol, str, os.PathLike, list[Chem.Mol], tuple[Chem.Mol, ...]]]
+            Optional new aligned 3D molecule(s) (single ``Chem.Mol``, SDF path, or sequence of
+            ``Chem.Mol`` objects) to score against the full series envelope.
+        :param mol_names: Optional[Union[str, list[str]]]
+            Optional display name(s) corresponding to ``query_mols``.
+
         :return: pd.DataFrame
             Ranked table with shape, hydrophobic, electrostatic, and overall novelty fractions plus
             unexplored 3D volume in Å³.
@@ -1333,7 +1338,35 @@ class Cliffs:
         voxel_vol = self.spacing ** 3
         s_all = np.stack([f["shape"] for f in self._mol_fields], axis=0)
         h_all = np.stack([f["hydrophobic"] for f in self._mol_fields], axis=0)
-        e_abs_all = np.stack([np.abs(f["electrostatic"]) for f in self._mol_fields], axis=0)
+        e_pos_all = np.stack([np.maximum(f["electrostatic"], 0.0) for f in self._mol_fields], axis=0)
+        e_neg_all = np.stack([np.maximum(-f["electrostatic"], 0.0) for f in self._mol_fields], axis=0)
+
+        def _score_novelty_record(
+            mol_name: str,
+            s_grid: np.ndarray,
+            h_grid: np.ndarray,
+            e_pos: np.ndarray,
+            e_neg: np.ndarray,
+            ref_s: np.ndarray,
+            ref_h: np.ndarray,
+            ref_e_pos: np.ndarray,
+            ref_e_neg: np.ndarray,
+        ) -> dict[str, Union[str, float]]:
+            s_excess = float(np.maximum(s_grid - ref_s, 0.0).sum())
+            s_nov = float(s_excess / max(float(s_grid.sum()), 1e-8))
+            h_nov = float(np.maximum(h_grid - ref_h, 0.0).sum() / max(float(h_grid.sum()), 1e-8))
+            e_excess = float(
+                np.maximum(e_pos - ref_e_pos, 0.0).sum() + np.maximum(e_neg - ref_e_neg, 0.0).sum()
+            )
+            e_nov = float(e_excess / max(float(e_pos.sum() + e_neg.sum()), 1e-8))
+            return {
+                "mol_name": mol_name,
+                "shape_novelty": round(s_nov, 4),
+                "hydrophobic_novelty": round(h_nov, 4),
+                "electrostatic_novelty": round(e_nov, 4),
+                "overall_novelty": round((s_nov + h_nov + e_nov) / 3.0, 4),
+                "unexplored_volume_A3": round(s_excess * voxel_vol, 2),
+            }
 
         records = []
         if query_mols is None:
@@ -1341,66 +1374,95 @@ class Cliffs:
             for i in range(n):
                 mask = np.ones(n, dtype=bool)
                 mask[i] = False
-                ref_s = s_all[mask].max(axis=0)
-                ref_h = h_all[mask].max(axis=0)
-                ref_e = e_abs_all[mask].max(axis=0)
-
-                s_nov = float(np.maximum(s_all[i] - ref_s, 0.0).sum() / max(float(s_all[i].sum()), 1e-8))
-                h_nov = float(np.maximum(h_all[i] - ref_h, 0.0).sum() / max(float(h_all[i].sum()), 1e-8))
-                e_nov = float(np.maximum(e_abs_all[i] - ref_e, 0.0).sum() / max(float(e_abs_all[i].sum()), 1e-8))
-                unexp_v = float(np.maximum(s_all[i] - ref_s, 0.0).sum() * voxel_vol)
                 records.append(
-                    {
-                        "mol_name": self.mol_names[i],
-                        "shape_novelty": round(s_nov, 4),
-                        "hydrophobic_novelty": round(h_nov, 4),
-                        "electrostatic_novelty": round(e_nov, 4),
-                        "overall_novelty": round((s_nov + h_nov + e_nov) / 3.0, 4),
-                        "unexplored_volume_A3": round(unexp_v, 2),
-                    }
+                    _score_novelty_record(
+                        self.mol_names[i],
+                        s_all[i],
+                        h_all[i],
+                        e_pos_all[i],
+                        e_neg_all[i],
+                        s_all[mask].max(axis=0),
+                        h_all[mask].max(axis=0),
+                        e_pos_all[mask].max(axis=0),
+                        e_neg_all[mask].max(axis=0),
+                    )
                 )
         else:
-            q_mols = _load_mols_input(query_mols)
+            if isinstance(query_mols, Chem.Mol):
+                q_mols = [Chem.Mol(query_mols)]
+            else:
+                q_mols = _load_mols_input(query_mols)
+
             if mol_names is not None:
-                if len(mol_names) != len(q_mols):
+                mol_names_list = [mol_names] if isinstance(mol_names, str) else list(mol_names)
+                if len(mol_names_list) != len(q_mols):
                     raise ValueError(
-                        f"Length of mol_names ({len(mol_names)}) must match query_mols ({len(q_mols)})."
+                        f"Length of mol_names ({len(mol_names_list)}) must match query_mols ({len(q_mols)})."
                     )
-                q_names = [str(nm) for nm in mol_names]
+                q_names = [str(nm) for nm in mol_names_list]
             else:
                 q_names = [
                     (m.GetProp("_Name").strip() if m.HasProp("_Name") and m.GetProp("_Name").strip() else f"Query_{i}")
                     for i, m in enumerate(q_mols)
                 ]
-            ref_s = s_all.max(axis=0)
-            ref_h = h_all.max(axis=0)
-            ref_e = e_abs_all.max(axis=0)
+
+            q_mols_h: list[Chem.Mol] = []
+            q_coords_list: list[np.ndarray] = []
             for nm, qm in zip(q_names, q_mols):
                 if qm.GetNumConformers() == 0:
                     raise ValueError(f"Query molecule {nm!r} has no 3D conformer.")
+                qm_h = _ensure_complete_hs(qm)
+                q_mols_h.append(qm_h)
+                pos = np.asarray(qm_h.GetConformer().GetPositions(), dtype=np.float64)
+                if pos.size:
+                    q_coords_list.append(pos)
+
+            ref_s = s_all.max(axis=0)
+            ref_h = h_all.max(axis=0)
+            ref_e_pos = e_pos_all.max(axis=0)
+            ref_e_neg = e_neg_all.max(axis=0)
+
+            eval_origin = self.origin
+            eval_shape = self.grid_shape
+            if q_coords_list:
+                all_q_coords = np.vstack(q_coords_list)
+                q_min = all_q_coords.min(axis=0) - self.padding
+                q_max = all_q_coords.max(axis=0) + self.padding
+                train_max = self.origin + (np.asarray(self.grid_shape, dtype=np.float64) - 1.0) * self.spacing
+                pad_lo = np.maximum(0, np.ceil((self.origin - q_min - 1e-9) / self.spacing).astype(int))
+                pad_hi = np.maximum(0, np.ceil((q_max - train_max - 1e-9) / self.spacing).astype(int))
+                if np.any(pad_lo > 0) or np.any(pad_hi > 0):
+                    eval_origin = self.origin - pad_lo * self.spacing
+                    eval_shape = tuple(
+                        int(s + lo + hi) for s, lo, hi in zip(self.grid_shape, pad_lo, pad_hi)
+                    )
+                    pad_width = [(int(lo), int(hi)) for lo, hi in zip(pad_lo, pad_hi)]
+                    ref_s = np.pad(ref_s, pad_width, mode="constant", constant_values=0.0)
+                    ref_h = np.pad(ref_h, pad_width, mode="constant", constant_values=0.0)
+                    ref_e_pos = np.pad(ref_e_pos, pad_width, mode="constant", constant_values=0.0)
+                    ref_e_neg = np.pad(ref_e_neg, pad_width, mode="constant", constant_values=0.0)
+
+            for nm, qm_h in zip(q_names, q_mols_h):
                 qf = _compute_molecule_fields(
-                    qm,
-                    self.origin,
-                    self.grid_shape,
+                    qm_h,
+                    eval_origin,
+                    eval_shape,
                     self.spacing,
                     charge_method=self._charge_method,
                 )
-                qs = qf["shape"]
-                qh = qf["hydrophobic"]
-                qe = np.abs(qf["electrostatic"])
-                s_nov = float(np.maximum(qs - ref_s, 0.0).sum() / max(float(qs.sum()), 1e-8))
-                h_nov = float(np.maximum(qh - ref_h, 0.0).sum() / max(float(qh.sum()), 1e-8))
-                e_nov = float(np.maximum(qe - ref_e, 0.0).sum() / max(float(qe.sum()), 1e-8))
-                unexp_v = float(np.maximum(qs - ref_s, 0.0).sum() * voxel_vol)
+                qe = qf["electrostatic"]
                 records.append(
-                    {
-                        "mol_name": nm,
-                        "shape_novelty": round(s_nov, 4),
-                        "hydrophobic_novelty": round(h_nov, 4),
-                        "electrostatic_novelty": round(e_nov, 4),
-                        "overall_novelty": round((s_nov + h_nov + e_nov) / 3.0, 4),
-                        "unexplored_volume_A3": round(unexp_v, 2),
-                    }
+                    _score_novelty_record(
+                        nm,
+                        qf["shape"],
+                        qf["hydrophobic"],
+                        np.maximum(qe, 0.0),
+                        np.maximum(-qe, 0.0),
+                        ref_s,
+                        ref_h,
+                        ref_e_pos,
+                        ref_e_neg,
+                    )
                 )
 
         return pd.DataFrame(records).sort_values("overall_novelty", ascending=False).reset_index(drop=True)
