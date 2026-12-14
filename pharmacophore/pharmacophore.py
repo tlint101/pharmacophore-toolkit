@@ -99,75 +99,51 @@ class Pharmacophore:
     def to_df(self, mols: Optional[list] = None, mol_name: Optional[list] = None,
               features: Optional[Union[str, dict]] = None):
         """
-        From a list of containing Chem.MOl and a list containing molecule names, create a dataframe displaying matching
-        features the molecules. Method will default to "default" settings. Users can use "rdkit" to set the model to
-        default RDKit features, or give a dictionary with feature:list pair, where the list contains SMARTS string for a
-        given feature.
+        From a list of ``Chem.Mol`` objects and optional molecule names, create a DataFrame displaying
+        matching feature counts per molecule. Defaults to ``"default"`` settings; also accepts
+        ``"rdkit"`` or a custom ``{feature: [SMARTS, ...]}`` dictionary.
+
         :param mols: Optional[list]
-            A list containing molecules in Chem.Mol format.
+            A list containing molecules in ``Chem.Mol`` format.
         :param mol_name: Optional[list]
             A list containing names of molecules.
-        :param features: Union[str, dict]
-            The feature type to be used in the pharmacophore model. This will default to "default" settings. Using
-            "rdkit" will set the model to default RDKit features. Custom features can be used by giving a dictionary
-            with feature:list pair, where the list contains SMARTS string for a given feature.
-        :return:
+        :param features: Optional[Union[str, dict]]
+            The feature type to be used in the pharmacophore model (``"default"``, ``"rdkit"``,
+            or a custom ``{feature: [SMARTS, ...]}`` dictionary).
+
+        :return: pandas.DataFrame
+            Feature-frequency table with feature families as rows and molecules as columns.
         """
-        global feat_factory
-        # set instance variable
         if features is None:
             features = self.features
 
         molecule_feature_frequencies = []
 
-        # use default features
         if features == 'rdkit':
-            feat_factory = feature_factory
-            # get default features, count frequency, and append into list
             for mol in mols:
-                feats = [feature.GetFamily() for feature in feat_factory.GetFeaturesForMol(mol)]
+                feats = [feature.GetFamily() for feature in feature_factory.GetFeaturesForMol(mol)]
                 feature_frequency = collections.Counter(feats)
                 molecule_feature_frequencies.append(feature_frequency)
 
-        # use default features
         elif features == 'default':
-            feature_list = []
-            # get features from constant file, count pharmacophore type, append to list
             for mol in mols:
-                feats = self._calc_pharmacophore(mol)
-                for feat in feats:
-                    feature_list.append(feat[0])
-                feature_frequency = collections.Counter(feature_list)
+                feats = self._calc_pharmacophore(mol, require_conformer=False)
+                feature_frequency = collections.Counter(feat[0] for feat in feats)
                 molecule_feature_frequencies.append(feature_frequency)
-                feature_list = []  # reset list to avoid double counting
 
-        # use custom features
         elif isinstance(features, dict):
-            # reset instance variable
             self.features = features
-
-            feature_list = []
-            # get features from constant file, count pharmacophore type, append to list
             for mol in mols:
-                feats = self._calc_pharmacophore(mol, features)
-                for feat in feats:
-                    feature_list.append(feat[0])
-                feature_frequency = collections.Counter(feature_list)
+                feats = self._calc_pharmacophore(mol, features, require_conformer=False)
+                feature_frequency = collections.Counter(feat[0] for feat in feats)
                 molecule_feature_frequencies.append(feature_frequency)
-                feature_list = []  # reset list to avoid double counting
 
-        elif isinstance(features, dict) is False:
+        else:
             raise ValueError("Only 'default', 'rdkit', or custom features as dictionary are supported!")
 
         # check if mol_name is given
         if mol_name is None:
-            mol_name = []
-            for x in range(len(mols)):
-                name = "Mol" + str(x)
-                mol_name.append(name)
-
-        # # for troubleshooting
-        # print(molecule_feature_frequencies)
+            mol_name = [f"Mol{x}" for x in range(len(mols))]
 
         # reformat table and rename columns to molecule list
         df = pd.DataFrame(molecule_feature_frequencies)
@@ -395,56 +371,69 @@ class Pharmacophore:
 
         return out_paths if is_multi else out_paths[0]
 
-    def _calc_pharmacophore(self, mol: Optional[Chem.Mol] = None, features: Optional[dict] = None):
+    def _calc_pharmacophore(
+        self,
+        mol: Optional[Chem.Mol] = None,
+        features: Optional[dict] = None,
+        require_conformer: bool = True,
+    ):
         """
-        Calculate pharmacophore features from a molecule using dict from constants
+        Calculate pharmacophore features from a molecule using SMARTS definitions.
+
         :param mol: Optional[Chem.Mol]
             Input molecule in ROMol format.
         :param features: Optional[dict]
-            Include custom features for calculating features.
-        :return:
-            List of pharmacophore type and centroid coordinates.
+            Custom ``{family: [SMARTS, ...]}`` mapping. Uses ``FEATURES`` when ``None``.
+        :param require_conformer: bool
+            When ``True`` (default), require a conformer and compute 3D centroids for each match.
+            When ``False``, match SMARTS topologically without requiring conformers (for 2D counts).
+
+        :return: list
+            Deduplicated list of ``[family, atom_indices, x, y, z]`` entries (coordinates are
+            ``None`` when ``require_conformer=False``).
         """
-        # read in custom feature dict
-        if features is None:
-            constant_feats = FEATURES
-        else:
-            constant_feats = features
+        if mol is None:
+            raise ValueError("mol cannot be None.")
 
-        # hold matches
-        matches = {}
+        constant_feats = FEATURES if features is None else features
+        if not isinstance(constant_feats, dict):
+            raise ValueError("features must be a dictionary mapping feature names to SMARTS lists.")
 
-        # Identify matches to feature dict
-        for key, value in constant_feats.items():
-            try:
-                query = [Chem.MolFromSmarts(smarts) for smarts in value]
-                matches[key] = find_matches(mol, query, verbose=False)
-            except:
-                pass
-        # remove duplicate SMARTS matches
-        cleaned_matches = {}
-        for key, value in matches.items():
-            unique_lists = []
-            for list in value:
-                if list not in unique_lists:
-                    unique_lists.append(list)
-            cleaned_matches[key] = unique_lists
-        # create list containing pharmacophore and centroid coordinates
+        if require_conformer and mol.GetNumConformers() == 0:
+            raise ValueError(
+                "Molecule has no conformer; embed 3D coordinates first (e.g. AllChem.EmbedMolecule)."
+            )
+
         pharmacophore = []
-        for key, value in cleaned_matches.items():
-            for match in value:
-                # extarct feature type, atom match, and XYZ position
-                p = [key, match[0], match[1][0], match[1][1], match[1][2]]
-                pharmacophore.append(p)
+        for key, value in constant_feats.items():
+            if isinstance(value, str) or not isinstance(value, (list, tuple)):
+                raise ValueError(
+                    f"Feature family {key!r} must map to a list or tuple of SMARTS strings."
+                )
+            query = []
+            for smarts in value:
+                if not isinstance(smarts, str) or not smarts.strip():
+                    raise ValueError(f"Invalid SMARTS pattern {smarts!r} in feature family {key!r}.")
+                pattern = Chem.MolFromSmarts(smarts)
+                if pattern is None or pattern.GetNumAtoms() == 0:
+                    raise ValueError(f"Invalid SMARTS pattern {smarts!r} in feature family {key!r}.")
+                query.append(pattern)
+
+            if require_conformer:
+                for atom_indices, centroid in find_matches(mol, query, verbose=False):
+                    pharmacophore.append([key, atom_indices, centroid[0], centroid[1], centroid[2]])
+            else:
+                for pattern in query:
+                    for atom_indices in mol.GetSubstructMatches(pattern):
+                        pharmacophore.append([key, atom_indices, None, None, None])
 
         # Deduplicate exact (family, atom_indices) matches (preserving dual Donor + Acceptor on the same atom)
         seen_family_indices = set()
         deduped = []
         for entry in pharmacophore:
-            label, atom_indexes, *rest = entry
-            key = (label, frozenset(atom_indexes))
-            if key not in seen_family_indices:
-                seen_family_indices.add(key)
+            dedup_key = (entry[0], frozenset(entry[1]))
+            if dedup_key not in seen_family_indices:
+                seen_family_indices.add(dedup_key)
                 deduped.append(entry)
 
         # Prefer Aromatic over Hydrophobe when both match the exact same ring
@@ -458,26 +447,29 @@ class Pharmacophore:
 
     def _calc_rdkit(self, mol: Optional[Chem.Mol] = None):
         """
-        Calculate pharmacophore features from a molecule using default RDKit methods.
+        Calculate pharmacophore features from a molecule using default RDKit feature definitions.
+
         :param mol: Optional[Chem.Mol]
-            input molecule in ROMol format.
-        :return:
-            List of pharmacophore type and centroid coordinates.
+            Input molecule in ROMol format. Must contain at least one conformer.
+
+        :return: list
+            List of ``[family, atom_indices, x, y, z]`` entries.
         """
-        # load default RDKit feature factory file
-        feat_factory = feature_factory
+        if mol is None:
+            raise ValueError("mol cannot be None.")
+        if mol.GetNumConformers() == 0:
+            raise ValueError(
+                "Molecule has no conformer; embed 3D coordinates first (e.g. AllChem.EmbedMolecule)."
+            )
 
-        # get list of features for molecule
-        features = feat_factory.GetFeaturesForMol(mol)
+        features = feature_factory.GetFeaturesForMol(mol)
 
-        # store pharmacophore features as list
         pharmacophore = []
         for feature in features:
             fam = feature.GetFamily()
             pos = feature.GetPos()
             atom_indices = feature.GetAtomIds()
-            pharmacophore_item = [fam, atom_indices, pos[0], pos[1], pos[2]]
-            pharmacophore.append(pharmacophore_item)
+            pharmacophore.append([fam, atom_indices, pos[0], pos[1], pos[2]])
 
         return pharmacophore
 
@@ -629,33 +621,41 @@ def fix_bond_order(
     return fixed_mol
 
 
-def find_matches(mol: Optional[Chem.Mol] = None, patterns: Optional[list[Chem.Mol]] = None, verbose=True):
+def find_matches(mol: Optional[Chem.Mol] = None, patterns: Optional[list[Chem.Mol]] = None, verbose: bool = True):
     """
-    Support function to visualize matches between query molecule and features.
+    Match SMARTS query patterns against a molecule and compute match centroid coordinates.
+
     :param mol: Optional[Chem.Mol]
-        Query molecule. Must be in ROMol format.
+        Query molecule in ROMol format. Must contain at least one conformer.
     :param patterns: Optional[list[Chem.Mol]]
-        A list of molecules to match against the query molecule.
-    :param verbose: Bool
-        Output messages for matches.
-    :return:
+        A list of compiled SMARTS query molecules to match against ``mol``.
+    :param verbose: bool
+        When ``True``, print a message for any pattern with zero matches.
+
+    :return: list
+        List of ``[atom_indices, (x, y, z)]`` entries across all patterns.
     """
+    if mol is None:
+        raise ValueError("mol cannot be None.")
+    if patterns is None:
+        raise ValueError("patterns cannot be None.")
+    if mol.GetNumConformers() == 0:
+        raise ValueError(
+            "Molecule has no conformer; embed 3D coordinates first (e.g. AllChem.EmbedMolecule)."
+        )
+
+    for idx, pattern in enumerate(patterns):
+        if pattern is None:
+            raise ValueError(f"Pattern at index {idx} cannot be None.")
+
     matches = []
     for pattern in patterns:
         matched = mol.GetSubstructMatches(pattern)
-        # get centroid and coordinates for each match
         for m in matched:
-            try:
-                centroid = _compute_match_centroid(mol, m)
-                matches.append([m, centroid])
-            except:
-                pass
-        # output statement if no matches
-        if verbose is True:
-            if len(matches) == 0:
-                output_message = Chem.MolToSmarts(pattern)
-                print(f"No Matches to {output_message}!")
-                return matches
+            centroid = _compute_match_centroid(mol, m)
+            matches.append([m, centroid])
+        if verbose and not matched:
+            print(f"No Matches to {Chem.MolToSmarts(pattern)}!")
 
     return matches
 

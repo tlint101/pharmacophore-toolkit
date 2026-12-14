@@ -56,8 +56,15 @@ class Draw:
         # set instance variables
         if mol is None:
             mol = self.mol
+        if mol is None:
+            raise ValueError("mol cannot be None.")
         if features is None:
             features = self.features
+
+        if not (features in ("default", "rdkit") or isinstance(features, dict)):
+            raise ValueError(
+                'Unknown features! Only "default" or "rdkit", or custom features as dict are supported!'
+            )
 
         # validate and merge custom colors without mutating caller dict
         color_palette = dict(FEATURE_COLORS)
@@ -67,22 +74,20 @@ class Draw:
             for key, val in color.items():
                 color_palette[key] = color_convert(val)
 
-        # calculate pharmacophore features
-        try:
-            pharm = Pharmacophore(features=features)
-            calc_features = pharm.calc_pharm(mol=mol)
-        except:
-            raise ValueError('Unknown features! Only "default" or "rdkit", or custom features as dict are supported!')
-
         # work on a copy. Compute2DCoords replaces the conformer and the atomLabel props below are
         # permanent, so operating on the input would strip the caller's molecule of its 3D
         # coordinates and leave labels behind on it
         mol = Chem.Mol(mol)
 
-        # flatten molecule into 2D
+        # flatten molecule into 2D before calculating features so 0-conformer SMILES mols
+        # have a conformer available for feature detection
         # NOTE: do not set rdDepictor.SetPreferCoordGen() here. It is a process-wide RDKit setting,
         # so toggling it inside this method changes the depiction of every later call in the session
         rdDepictor.Compute2DCoords(mol)
+
+        # calculate pharmacophore features
+        pharm = Pharmacophore(features=features)
+        calc_features = pharm.calc_pharm(mol=mol)
 
         # highlight_rads is in molecule units, so scale it to the depiction to keep the circles the
         # same size relative to the molecule no matter which depictor produced the coordinates
@@ -356,8 +361,16 @@ class View:
 
         pharma_spec = self.pharmacophore if pharmacophore is None else pharmacophore
         if pharma_spec is None or isinstance(pharma_spec, (str, dict)):
-            calc = Pharmacophore(features="default" if pharma_spec is None else pharma_spec)
-            pharma_list = [calc.calc_pharm(mol=m) for m in mols]
+            feat_spec = "default" if pharma_spec is None else pharma_spec
+            if not (feat_spec in ("default", "rdkit") or isinstance(feat_spec, dict)):
+                raise ValueError(
+                    "Only 'default', 'rdkit', or custom features as dictionary are supported!"
+                )
+            calc = Pharmacophore(features=feat_spec)
+            pharma_list = [
+                [] if m.GetNumConformers() == 0 else calc.calc_pharm(mol=m)
+                for m in mols
+            ]
         elif isinstance(pharma_spec, (list, tuple)):
             if len(pharma_spec) == 0:
                 if len(mols) == 1:
