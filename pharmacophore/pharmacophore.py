@@ -591,46 +591,42 @@ def _write_single_features_pml(
         print(f"Feature visualization script written to {savepath}.")
 
 
-def fix_bond_order(mol: Chem.Mol, template_smi: str, savepath: Optional[str] = None):
+def fix_bond_order(
+    mol: Chem.Mol,
+    template_smi: str,
+    savepath: Optional[Union[str, os.PathLike]] = None,
+) -> Chem.Mol:
     """
-    Fix bond order for a given molecule. A template smiles string must be given.
+    Fix bond orders for a molecule using a template SMILES string while preserving 3D coordinates.
+
     :param mol: Chem.Mol
-        Molecule to fix. Must be in ROMol format.
+        Molecule to fix. Must be an RDKit ``Chem.Mol`` object.
     :param template_smi: str
-        A smiles string for molecule to fix. Recommend canonical smiles string if possible.
-    :param savepath: Optional[str]
-        Set the save path for the molecule. Output will be in sdf format.
-    :return:
+        Template SMILES string for the molecule to fix. A canonical SMILES string is recommended.
+    :param savepath: Optional[Union[str, os.PathLike]]
+        Optional save path for the fixed molecule in SDF format. When ``None``, no file is written.
+
+    :return: Chem.Mol
+        Molecule with explicit hydrogens removed and bond orders assigned from the template,
+        preserving atom order, properties, and existing conformers.
     """
-    # remove hydrogen if present
-    mol_prep = Chem.RemoveHs(mol)
+    if mol is None:
+        raise ValueError("mol cannot be None.")
 
-    # read template
+    if not isinstance(template_smi, str) or not template_smi.strip():
+        raise ValueError(f"Invalid template SMILES: {template_smi!r}")
+
     template = Chem.MolFromSmiles(template_smi)
+    if template is None or template.GetNumAtoms() == 0:
+        raise ValueError(f"Invalid template SMILES: {template_smi!r}")
 
-    # assign bond orders to crystal ligand
-    fixed_mol = AllChem.AssignBondOrdersFromTemplate(mol_prep, template)
+    mol_prep = Chem.RemoveHs(mol)
+    fixed_mol = AllChem.AssignBondOrdersFromTemplate(template, mol_prep)
 
-    # Map atoms from the template to the docked pose
-    template_mapping = mol_prep.GetSubstructMatch(template)
+    if savepath is not None:
+        Chem.MolToMolFile(fixed_mol, str(savepath))
 
-    if not template_mapping:
-        raise ValueError("Failed to match template to docked pose.")
-
-    # Transfer 3D coordinates from docked_pose to fixed_mol
-    new_conformer = Chem.Conformer(fixed_mol.GetNumAtoms())
-    original_conformer = mol_prep.GetConformer()
-
-    # set coordinates of heavy atoms to fixed_mol
-    for new_idx, origin_idx in enumerate(template_mapping):
-        pos = original_conformer.GetAtomPosition(origin_idx)
-        new_conformer.SetAtomPosition(new_idx, pos)
-
-    # Add 3D coordinates to the molecule
-    fixed_mol.AddConformer(new_conformer, assignId=True)
-
-    # save file
-    Chem.MolToMolFile(fixed_mol, savepath)
+    return fixed_mol
 
 
 def find_matches(mol: Optional[Chem.Mol] = None, patterns: Optional[list[Chem.Mol]] = None, verbose=True):
