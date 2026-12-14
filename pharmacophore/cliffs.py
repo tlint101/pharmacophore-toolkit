@@ -473,7 +473,6 @@ def decode_grid_compact(payload: dict) -> np.ndarray:
 
 def _shape_tanimoto_matrix(shape_grids: list[np.ndarray]) -> np.ndarray:
     """Compute pairwise 3D continuous shape Tanimoto similarity from voxel grids."""
-    n = len(shape_grids)
     vecs = np.vstack([g.ravel() for g in shape_grids])  # (n, V)
     dots = vecs @ vecs.T
     norms = np.diag(dots)
@@ -576,75 +575,129 @@ def _load_mols_input(
     raise TypeError("mols must be a path to a 3D .sdf file or a sequence of RDKit Chem.Mol objects.")
 
 
+_POSE_SUFFIX_RE = re.compile(r"(?:_(?:pose|conf)_?|_)\d+$", flags=re.IGNORECASE)
+
+
 def _match_mols_to_data(
     df: pd.DataFrame,
     raw_mols: list[Chem.Mol],
     smi_col: str,
     name_col: Optional[str],
 ) -> tuple[list[Chem.Mol], list[str]]:
-    """Match loaded 3D molecules to ``df`` rows via ``_Name``, canonical SMILES, or row order."""
+    """Match loaded 3D molecules to ``df`` rows via exact ``_Name``, canonical SMILES, pose stem, or row order."""
     n_rows = len(df)
     if name_col is not None and name_col in df.columns:
         row_names = [str(v).strip() for v in df[name_col].tolist()]
     else:
         row_names = [f"Mol_{i}" for i in range(n_rows)]
 
-    # 1. Exact, case-insensitive, or pose-suffix-stripped match via SDF _Name
-    mol_by_name: dict[str, Chem.Mol] = {}
-    mol_by_lower: dict[str, Chem.Mol] = {}
-    mol_by_stem: dict[str, Chem.Mol] = {}
-    for m in raw_mols:
+    has_smi_col = smi_col in df.columns
+    ref_mols: Optional[list[Optional[Chem.Mol]]] = None
+    df_can_iso: Optional[list[Optional[str]]] = None
+    if has_smi_col:
+        ref_mols = [Chem.MolFromSmiles(str(smi)) for smi in df[smi_col].tolist()]
+        df_can_iso = [
+            Chem.MolToSmiles(r, canonical=True, isomericSmiles=True) if r is not None else None
+            for r in ref_mols
+        ]
+
+    raw_no_h = [Chem.RemoveHs(Chem.Mol(m)) for m in raw_mols]
+    raw_can_iso = [Chem.MolToSmiles(m, canonical=True, isomericSmiles=True) for m in raw_no_h]
+
+    def _finalize(src_indices: list[int]) -> tuple[list[Chem.Mol], list[str]]:
+        matched = []
+        for rn, idx in zip(row_names, src_indices):
+            mc = Chem.Mol(raw_mols[idx])
+            mc.SetProp("_Name", rn)
+            matched.append(mc)
+        return matched, row_names
+
+    def _has_conflicting_duplicate(src_indices: list[int]) -> bool:
+        seen_src: dict[int, int] = {}
+        for row_idx, src_idx in enumerate(src_indices):
+            prev_row = seen_src.get(src_idx)
+            if prev_row is None:
+                seen_src[src_idx] = row_idx
+                continue
+            if (
+                df_can_iso is not None
+                and df_can_iso[row_idx] is not None
+                and df_can_iso[prev_row] is not None
+            ):
+                if df_can_iso[row_idx] != df_can_iso[prev_row]:
+                    return True
+            elif row_names[row_idx] != row_names[prev_row]:
+                return True
+        return False
+
+    # Build exact, case-insensitive, and strict pose-suffix stem lookup indices
+    idx_by_name: dict[str, int] = {}
+    idx_by_lower: dict[str, int] = {}
+    idx_by_stem: dict[str, int] = {}
+    stem_smiles: dict[str, str] = {}
+    ambiguous_stems: set[str] = set()
+    for idx, (m, can) in enumerate(zip(raw_mols, raw_can_iso)):
         nm = m.GetProp("_Name").strip() if m.HasProp("_Name") else ""
         if not nm:
             continue
-        mol_by_name.setdefault(nm, m)
-        mol_by_lower.setdefault(nm.lower(), m)
-        stem = re.sub(r"(?:_pose|_conf|_)?\d+$", "", nm, flags=re.IGNORECASE).rstrip("_").lower()
-        if stem:
-            mol_by_stem.setdefault(stem, m)
+        idx_by_name.setdefault(nm, idx)
+        idx_by_lower.setdefault(nm.lower(), idx)
+        if _POSE_SUFFIX_RE.search(nm):
+            stem = _POSE_SUFFIX_RE.sub("", nm).rstrip("_").lower()
+            if stem and stem not in ambiguous_stems:
+                if stem not in idx_by_stem:
+                    idx_by_stem[stem] = idx
+                    stem_smiles[stem] = can
+                elif stem_smiles[stem] != can:
+                    ambiguous_stems.add(stem)
+                    idx_by_stem.pop(stem, None)
 
-    if mol_by_name and all(
-        (rn in mol_by_name or rn.lower() in mol_by_lower or rn.lower() in mol_by_stem)
-        for rn in row_names
-    ):
-        matched = []
-        for rn in row_names:
-            src = mol_by_name.get(rn)
-            if src is None:
-                src = mol_by_lower.get(rn.lower())
-            if src is None:
-                src = mol_by_stem[rn.lower()]
-            m = Chem.Mol(src)
-            m.SetProp("_Name", rn)
-            matched.append(m)
-        return matched, row_names
+    # 1. Exact or case-insensitive match via SDF _Name
+    if idx_by_name:
+        tier1 = [
+            idx_by_name[rn] if rn in idx_by_name else idx_by_lower.get(rn.lower())
+            for rn in row_names
+        ]
+        if all(i is not None for i in tier1) and not _has_conflicting_duplicate(tier1):
+            return _finalize(tier1)
 
     # 2. Match by canonical SMILES (isomeric first, then non-isomeric if all rows map uniquely)
-    has_smi_col = smi_col in df.columns
-    if has_smi_col:
-        ref_mols = [Chem.MolFromSmiles(str(smi)) for smi in df[smi_col].tolist()]
-        if all(r is not None for r in ref_mols):
-            raw_no_h = [Chem.RemoveHs(Chem.Mol(m)) for m in raw_mols]
-            for isomeric in (True, False):
-                df_cans = [
-                    Chem.MolToSmiles(r, canonical=True, isomericSmiles=isomeric)
-                    for r in ref_mols
-                ]
-                if not isomeric and len(set(df_cans)) != len(df_cans):
-                    continue
-                mol_by_smi: dict[str, Chem.Mol] = {}
-                for m, m_no_h in zip(raw_mols, raw_no_h):
-                    can = Chem.MolToSmiles(m_no_h, canonical=True, isomericSmiles=isomeric)
-                    mol_by_smi.setdefault(can, m)
-                if all(can in mol_by_smi for can in df_cans):
-                    matched = []
-                    for rn, can in zip(row_names, df_cans):
-                        mc = Chem.Mol(mol_by_smi[can])
-                        mc.SetProp("_Name", rn)
-                        matched.append(mc)
-                    return matched, row_names
+    if ref_mols is not None and all(r is not None for r in ref_mols):
+        for isomeric in (True, False):
+            df_cans = (
+                df_can_iso
+                if isomeric
+                else [Chem.MolToSmiles(r, canonical=True, isomericSmiles=False) for r in ref_mols]
+            )
+            if not isomeric and len(set(df_cans)) != len(df_cans):
+                continue
+            raw_cans = (
+                raw_can_iso
+                if isomeric
+                else [Chem.MolToSmiles(m, canonical=True, isomericSmiles=False) for m in raw_no_h]
+            )
+            idx_by_smi: dict[str, int] = {}
+            for idx, can in enumerate(raw_cans):
+                idx_by_smi.setdefault(can, idx)
+            if all(can in idx_by_smi for can in df_cans):
+                return _finalize([idx_by_smi[can] for can in df_cans])
 
-    # 3. Fallback: match by row order when counts agree
+    # 3. Strict pose-suffix stem fallback (exact -> lower -> unambiguous stem)
+    if idx_by_stem:
+        tier3 = [
+            idx_by_name[rn]
+            if rn in idx_by_name
+            else (
+                idx_by_lower[rn.lower()]
+                if rn.lower() in idx_by_lower
+                else idx_by_stem.get(rn.lower())
+            )
+            for rn in row_names
+        ]
+        if all(i is not None for i in tier3) and not _has_conflicting_duplicate(tier3):
+            return _finalize(tier3)
+
+    # 4. Fallback: match by row order when counts agree
     if len(raw_mols) == n_rows:
         if has_smi_col:
             warnings.warn(
@@ -654,12 +707,7 @@ def _match_mols_to_data(
                 RuntimeWarning,
                 stacklevel=3,
             )
-        matched = []
-        for rn, m in zip(row_names, raw_mols):
-            mc = Chem.Mol(m)
-            mc.SetProp("_Name", rn)
-            matched.append(mc)
-        return matched, row_names
+        return _finalize(list(range(n_rows)))
 
     raise ValueError(
         f"Could not match {len(raw_mols)} 3D molecules to {n_rows} rows in data. "
@@ -761,7 +809,6 @@ class Cliffs:
             df["pIC50"] = potency
         self.data = df
         self._activities = np.asarray(potency, dtype=np.float64)
-        self._raw_activities = df[act_col].to_numpy(dtype=np.float64)
 
         raw_mols = _load_mols_input(mols)
         matched_mols, mol_names = _match_mols_to_data(df, raw_mols, smi_col=smi_col, name_col=self.name_col)
