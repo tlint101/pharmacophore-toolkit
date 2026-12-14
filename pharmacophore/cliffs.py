@@ -405,6 +405,8 @@ def encode_grid_compact(grid: np.ndarray) -> dict[str, Union[list[int], float, s
         Dictionary with ``shape``, ``vmin``, ``vmax``, and ``b64`` payload.
     """
     arr = np.asarray(grid, dtype=np.float64)
+    if arr.size and not np.all(np.isfinite(arr)):
+        raise ValueError("Grid contains non-finite values (NaN or Inf).")
     vmin = float(arr.min()) if arr.size else 0.0
     vmax = float(arr.max()) if arr.size else 0.0
     span = vmax - vmin
@@ -1911,8 +1913,11 @@ class Cliffs:
         layers_to_pack = list(_CLIFF_LAYERS) + list(_ACTIVE_LAYERS) + ["ExploredShape", "ExploredHydrophobic"]
 
         def _pack_u8(arr: np.ndarray) -> dict:
-            vmin = float(arr.min())
-            vmax = float(arr.max())
+            arr = np.asarray(arr, dtype=np.float64)
+            if arr.size and not np.all(np.isfinite(arr)):
+                raise ValueError("Grid contains non-finite values (NaN or Inf).")
+            vmin = float(arr.min()) if arr.size else 0.0
+            vmax = float(arr.max()) if arr.size else 0.0
             if vmax - vmin <= 1e-12:
                 q = np.zeros(arr.size, dtype=np.uint8)
             else:
@@ -2163,10 +2168,14 @@ def _write_single_field_pml(
     verbose: bool = True,
 ) -> None:
     """Write a self-contained drag-and-drop PyMOL ``.pml`` script styling only the volumetric fields."""
+    if not np.isfinite(float(isolevel)):
+        raise ValueError(f"isolevel must be a finite number, got {isolevel!r}.")
     encoded_layers: list[dict] = []
     for lname in selected_layers:
-        arr = fields[lname]
-        if float(arr.max()) < float(isolevel):
+        arr = np.asarray(fields[lname], dtype=np.float64)
+        if arr.size and not np.all(np.isfinite(arr)):
+            raise ValueError(f"Field layer {lname!r} contains non-finite values (NaN or Inf).")
+        if not arr.size or float(arr.max()) < float(isolevel):
             continue
         enc = encode_grid_compact(arr)
         rgb = rgb_map.get(lname, FIELD_COLORS[lname])

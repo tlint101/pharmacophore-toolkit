@@ -1487,17 +1487,19 @@ def _to_pscale(activity: Optional[list], units: str = "nM"):
     unit_lower = unit_clean.lower()
 
     if unit_clean in ("nM", "uM", "µM", "mM"):
-        for x in activity:
-            if np.any(x <= 0):
-                raise ValueError("Error! Input Activity must be greater than 0!")
+        arr = np.asarray(activity, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Error! Input Activity must be finite numbers!")
+        if np.any(arr <= 0):
+            raise ValueError("Error! Input Activity must be greater than 0!")
         offset = {"nM": 9.0, "uM": 6.0, "µM": 6.0, "mM": 3.0}[unit_clean]
-        return [float(offset - np.log10(x)) for x in activity]
+        return [float(offset - np.log10(v)) for v in arr]
 
     if unit_lower in ("%", "pct", "percent", "pic50", "pki", "pec50", "pkd", "pac50", "pgi50", "pkb", "raw"):
-        values = [float(x) for x in activity]
-        if any(np.isnan(v) or np.isinf(v) for v in values):
+        arr = np.asarray(activity, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
             raise ValueError("Error! Input Activity must be finite numbers!")
-        return values
+        return [float(v) for v in arr]
 
     raise ValueError(
         f"Unsupported units={units!r}. Expected 'nM', 'uM'/'µM', 'mM', '%', "
