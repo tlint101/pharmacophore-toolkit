@@ -101,6 +101,7 @@ INTERACTIVE_COLORS = {
     "LumpedHydrophobe": "seagreen",
     "PosIonizable": "deepskyblue",
     "NegIonizable": "mediumorchid",
+    "ZnBinder": "slategray",
 }
 
 #: Normalized RGB tuples per pharmacophore family for 2D depictions and PyMOL (derived from ``INTERACTIVE_COLORS``).

@@ -29,27 +29,43 @@ class Draw:
         self.mol = mol
         self.features = features
 
-    def draw_pharm(self, mol: Chem.Mol, features: Optional[Union[str, dict]] = None, color: dict = None,
-                   savepath: str = None):
+    def draw_pharm(
+        self,
+        mol: Chem.Mol,
+        features: Optional[Union[str, dict]] = None,
+        color: Optional[dict] = None,
+        savepath: Optional[str] = None,
+    ):
         """
-        Draw a 2D pharmacophore image
+        Draw a 2D pharmacophore image.
+
         :param mol: Chem.Mol
-            A molecule in ROMol format.
-        :param features: str
-            Determines which feature algorithm to use. Can use 'default' or 'rdkit'.
-        :param color: dict
-            Options to modify color of features. Must contain the name of the features. Colors can be given as either
-            distinct name or hex codes.
-        :param savepath: str
+            A molecule in ROMol format. Falls back to ``self.mol`` when ``None``.
+        :param features: Optional[Union[str, dict]]
+            Determines which feature algorithm to use: ``'default'``, ``'rdkit'``, or a custom
+            ``{family: [SMARTS, ...]}`` dictionary. Falls back to ``self.features`` when ``None``.
+        :param color: Optional[dict]
+            Optional mapping of ``{family: color}`` to override or add feature colors (CSS color
+            names, hex codes, or RGB tuples). Merged onto default colors without mutating the input
+            dictionary.
+        :param savepath: Optional[str]
             Set the savepath to save the image.
-        :return:
+
+        :return: None
         """
         # set instance variables
-        global color_palette
         if mol is None:
             mol = self.mol
         if features is None:
             features = self.features
+
+        # validate and merge custom colors without mutating caller dict
+        color_palette = dict(FEATURE_COLORS)
+        if color is not None:
+            if not isinstance(color, dict):
+                raise ValueError("color must be a dict mapping feature names to colors.")
+            for key, val in color.items():
+                color_palette[key] = color_convert(val)
 
         # calculate pharmacophore features
         try:
@@ -76,23 +92,12 @@ class Draw:
         atom_highlights = defaultdict(list)
         highlight_rads = {}
 
-        # set to default or custom colors
-        if color is None:
-            color_palette = FEATURE_COLORS
-        elif isinstance(color, dict):
-            for key in color:
-                color[key] = color_convert(color[key])
-            color_palette = color
-
-        # calc features and append results to atom_highlights and highlight_rads
+        # map calculated features to atom highlights using resolved palette
         for feature in calc_features:
             if feature[0] in color_palette:
-                # extract colors from constants
-                color = color_palette[feature[0]]
-                # # for troubleshooting
-                # print(color)
+                feat_color = color_palette[feature[0]]
                 for atom_id in feature[1]:
-                    atom_highlights[atom_id].append(color)
+                    atom_highlights[atom_id].append(feat_color)
                     highlight_rads[atom_id] = highlight_radius
 
         drawer = rdMolDraw2D.MolDraw2DCairo(800, 800)
@@ -117,65 +122,84 @@ class Draw:
         drawer.FinishDrawing()
         png = drawer.GetDrawingText()
 
-        # Set figure legend for feature and color type
-        fig, (ax, picture) = plt.subplots(
-            nrows=2,
-            figsize=(4, 4),
-            gridspec_kw={"height_ratios": [1, 5]},
-        )
-
-        # draw image and remove temporary file
-        mol_image = img.imread(io.BytesIO(png), format="png")
-        picture.imshow(mol_image)
-        picture.axis("off")
-
-        # Data for the circles
-        circle_radii = [0, 50, 100, 150, 200, 250]
-        feature_values = list(color_palette.values())  # extract color values
-        circle_colors = [i for i in feature_values]  # match circle to color values
-
-        # get color labels for fig legend
+        # resolve legend annotations by family key so colors always match highlights
         if isinstance(features, dict):
-            circle_annotations = list(features.keys())
+            circle_annotations = [fam for fam in features.keys() if fam in color_palette]
         elif features == "rdkit":
-            circle_annotations = [
+            rdkit_order = (
                 "Donor",
                 "Acceptor",
                 "Aromatic",
                 "Hydrophobe",
                 "LumpedHydrophobe",
                 "PosIonizable",
-            ]
+                "NegIonizable",
+                "ZnBinder",
+            )
+            detected = {feat[0] for feat in calc_features if feat[0] in color_palette}
+            if detected:
+                circle_annotations = [fam for fam in rdkit_order if fam in detected]
+                for feat in calc_features:
+                    fam = feat[0]
+                    if fam in color_palette and fam not in circle_annotations:
+                        circle_annotations.append(fam)
+            else:
+                circle_annotations = [fam for fam in rdkit_order if fam in color_palette]
         else:
             circle_annotations = [
-                "Donor",
-                "Acceptor",
-                "Aromatic",
-                "Hydrophobe",
+                fam for fam in ("Donor", "Acceptor", "Aromatic", "Hydrophobe")
+                if fam in color_palette
             ]
-        # Draw the circles and annotations
-        fontsize = 6
-        if features == "rdkit":
-            fontsize = 4
 
-        for radius, color, annotation in zip(
-                circle_radii, circle_colors, circle_annotations
-        ):
-            x = radius
-            circle = plt.Circle((x, -5), 5, color=color)  # , alpha=0.5)
-            ax.add_patch(circle)
-            ax.annotate(
-                annotation,
-                (x, 10),
-                va="center",
-                ha="center",
-                fontsize=fontsize,
-                fontweight="bold",
-            )
+        n_items = len(circle_annotations)
+        n_rows = max(1, math.ceil(n_items / 4))
+        cols = max(1, math.ceil(n_items / n_rows))
+        legend_height_ratio = 1.0 + 0.7 * (n_rows - 1)
+
+        # Set figure legend for feature and color type
+        fig, (ax, picture) = plt.subplots(
+            nrows=2,
+            figsize=(4, 4),
+            gridspec_kw={"height_ratios": [legend_height_ratio, 5]},
+        )
+
+        # draw molecule image
+        mol_image = img.imread(io.BytesIO(png), format="png")
+        picture.imshow(mol_image)
+        picture.axis("off")
+
+        max_label_len = max((len(label) for label in circle_annotations), default=0)
+        fontsize = 5 if (max_label_len > 12 or (cols >= 4 and max_label_len > 10)) else 6
+
+        legend_width = 280.0
+        row_step = 36.0
+        for row_idx in range(n_rows):
+            row_start = row_idx * cols
+            row_labels = circle_annotations[row_start:row_start + cols]
+            if not row_labels:
+                continue
+            row_len = len(row_labels)
+            slot_width = legend_width / cols
+            row_x_offset = 0.5 * (cols - row_len) * slot_width
+            y_center = (n_rows - 1 - row_idx) * row_step
+
+            for col_idx, annotation in enumerate(row_labels):
+                x = row_x_offset + (col_idx + 0.5) * slot_width
+                dot_color = color_palette[annotation]
+                circle = plt.Circle((x, y_center - 5), 5, color=dot_color)
+                ax.add_patch(circle)
+                ax.annotate(
+                    annotation,
+                    (x, y_center + 10),
+                    va="center",
+                    ha="center",
+                    fontsize=fontsize,
+                    fontweight="bold",
+                )
 
         # Set axis limits
-        ax.set_xlim(-10, 270)
-        ax.set_ylim(-20, 20)
+        ax.set_xlim(0, legend_width)
+        ax.set_ylim(-18, (n_rows - 1) * row_step + 22)
         ax.axis("off")
 
         # Set aspect ratio to equal
