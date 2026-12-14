@@ -8,7 +8,7 @@ import numpy as np
 import py3Dmol
 from PIL import Image
 from rdkit import Chem, DataStructs
-from rdkit.Chem import Draw, rdDepictor, rdFMCS, AllChem, rdFingerprintGenerator, MACCSkeys
+from rdkit.Chem import Draw, rdDepictor, rdFMCS, rdFingerprintGenerator, MACCSkeys
 from rdkit.Chem.Crippen import MolLogP
 from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Avalon import pyAvalonTools
@@ -215,29 +215,32 @@ class SAR:
         return sal_df
 
     def highlight_cliffs(self, smi_list: Optional[list] = None, ncols: int = 2, subsize: tuple = (400, 400),
-                         legend: Optional[list] = None, highlight_color: Optional[str] = None, radius: int = 0.3,
+                         legend: Optional[list] = None, highlight_color: Optional[str] = None, radius: float = 0.3,
                          SVG: bool = False, savepath: Optional[str] = None):
         """
         Draw and highlight differing structures in 2D. For each molecule, the Maximum Common Substructure (MCS) is
         identified. Only differing functional groups will be highlighted. Information is pulled from the pd.DataFrame
         given when initializing class SAR().
-        :param smi_col: str
-            Column name containing SMILES strings.
+
+        :param smi_list: Optional[list]
+            Optional list of SMILES strings to depict. Defaults to ``self.data[self.smi_col]``.
         :param ncols: int
             Set the number of columns for drawn molecules.
         :param subsize: tuple
             Set the drawing size for each molecule.
         :param legend: Optional[list]
-            Set the legend for each moleucle in the grid.
+            Set the legend for each molecule in the grid.
         :param highlight_color: Optional[str]
             Set the color style of the highlights. Names must be found in Matplotlib.
-        :param radius: int
+        :param radius: float
             Set the highlight radius.
         :param SVG: bool
             Whether to output image in SVG format. Defaults to False, giving a .png image.
         :param savepath: Optional[str]
             Set the savepath for the image.
+
         :return:
+            RDKit grid image (PIL image or SVG object) with non-MCS substituent atoms highlighted.
         """
         # extract smi and convert to RDKit object
         if smi_list is None:
@@ -264,25 +267,26 @@ class SAR:
 
         # find mcs and create RDKit object
         mcs = rdFMCS.FindMCS(mol_list)
-        mcs_mol = Chem.MolFromSmarts(mcs.smartsString)
+        mcs_mol = Chem.MolFromSmarts(mcs.smartsString) if mcs.numAtoms > 0 and mcs.smartsString else None
         self._mcs_mol = mcs_mol
 
-        # align mols
-        try:
-            ref = Chem.MolFromSmiles(smi_list[0])
-            AllChem.Compute2DCoords(ref)
+        # align mols onto shared MCS template with per-molecule fallback
+        ref = Chem.Mol(mol_list[0])
+        rdDepictor.Compute2DCoords(ref)
+        if mcs_mol is not None and mcs.numAtoms >= 3 and ref.HasSubstructMatch(mcs_mol):
             for mol in mol_list:
-                AllChem.GenerateDepictionMatching2DStructure(mol, ref)
-        except Exception as e:
-            print(f"{e}\nCannot Align Molecules.")
+                try:
+                    rdDepictor.GenerateDepictionMatching2DStructure(mol, ref, refPatt=mcs_mol)
+                except Exception:
+                    rdDepictor.Compute2DCoords(mol)
+        else:
+            for mol in mol_list:
+                rdDepictor.Compute2DCoords(mol)
 
-        # extract matching atoms
-        atom_match = []
+        # extract differing atoms outside MCS
         atom_difference = []
         for mol in mol_list:
-            match_atoms = mol.GetSubstructMatch(mcs_mol)
-            atom_match.append(match_atoms)
-
+            match_atoms = set(mol.GetSubstructMatch(mcs_mol)) if mcs_mol is not None else set()
             diff_atoms = [atom.GetIdx() for atom in mol.GetAtoms() if atom.GetIdx() not in match_atoms]
             atom_difference.append(diff_atoms)
 
