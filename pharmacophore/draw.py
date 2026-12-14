@@ -274,46 +274,132 @@ class Draw:
 
 
 class View:
-    def __init__(self, mol: Optional[Union[Chem.Mol, list[Chem.Mol]]] = None,
-                 pharmacophore: Optional[Union[str, dict]] = 'default', type: str = "jupyter"):
+    def __init__(
+        self,
+        mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]] = None,
+        pharmacophore: Optional[Union[str, dict, list, tuple]] = "default",
+        type: str = "jupyter",
+    ):
         """
         Shared functions for the View() class.
-        :param mol: Optional[Union[Chem.Mol, list[Chem.Mol]]]
-            A set of ROMols in a list to render.
-        :param pharmacophore: Optional[Union[str, dict]]
-            A set of pharmacophores for rendering.
-        :param type: str
-            Set the output for Jupyter or Marimo notebooks. Defaults to Jupyter.
-        """
-        # check type
-        if type.lower() not in ("jupyter", "marimo"):
-            raise ValueError("Only 'jupyter' or 'marimo' accepted!")
-        else:
-            self.type = type
-            self.mol = mol
-            self.pharmacophore = pharmacophore
 
-    def view(self, mol: Optional[Union[list[Chem.Mol], Chem.Mol]] = None, pharmacophore: Optional[list] = None,
-             color: Optional[dict] = None, labels: bool = True, window: tuple = (500, 500),
-             prefix: str = "pharmacophore"):
+        :param mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]]
+            A single RDKit molecule or a list/tuple of molecules to render.
+        :param pharmacophore: Optional[Union[str, dict, list, tuple]]
+            Feature mode (``'default'``, ``'rdkit'``, or custom SMARTS dict) or precomputed
+            pharmacophore feature list(s) for rendering.
+        :param type: str
+            Set the output for Jupyter or Marimo notebooks (case-insensitive). Defaults to ``'jupyter'``.
+        """
+        if not isinstance(type, str) or type.lower() not in ("jupyter", "marimo"):
+            raise ValueError("Only 'jupyter' or 'marimo' accepted!")
+        self.type = type.lower()
+        self.mol = mol
+        self.pharmacophore = pharmacophore
+
+    @staticmethod
+    def _is_feature_entry(item: Any) -> bool:
+        """Return True if ``item`` matches ``[family, atom_indices, x, y, z, ...]``."""
+        return isinstance(item, (list, tuple)) and len(item) >= 5 and isinstance(item[0], str)
+
+    def _normalize_view_inputs(
+        self,
+        mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]],
+        pharmacophore: Optional[Union[str, dict, list, tuple]],
+        color: Optional[dict[Any, Any]],
+    ) -> tuple[list[Chem.Mol], list[list], dict[Any, Any]]:
+        """Normalize molecule, pharmacophore, and color inputs shared by Jupyter and Marimo viewers."""
+        resolved_mol = self.mol if mol is None else mol
+        if resolved_mol is None:
+            raise ValueError("mol cannot be None.")
+
+        if isinstance(resolved_mol, Chem.Mol):
+            mols = [resolved_mol]
+        elif isinstance(resolved_mol, (list, tuple)):
+            mols = list(resolved_mol)
+        else:
+            raise ValueError("mol must be an RDKit Chem.Mol or a list/tuple of Chem.Mol objects.")
+
+        if not mols:
+            raise ValueError("mol cannot be empty.")
+        for idx, m in enumerate(mols):
+            if m is None:
+                raise ValueError(f"mol[{idx}] cannot be None.")
+            if not isinstance(m, Chem.Mol):
+                raise ValueError(f"Expected RDKit Chem.Mol at mol[{idx}], got {type(m).__name__}.")
+
+        pharma_spec = self.pharmacophore if pharmacophore is None else pharmacophore
+        if pharma_spec is None or isinstance(pharma_spec, (str, dict)):
+            calc = Pharmacophore(features="default" if pharma_spec is None else pharma_spec)
+            pharma_list = [calc.calc_pharm(mol=m) for m in mols]
+        elif isinstance(pharma_spec, (list, tuple)):
+            if len(pharma_spec) == 0:
+                if len(mols) == 1:
+                    pharma_list = [[]]
+                else:
+                    raise ValueError(
+                        f"pharmacophore length (0) does not match number of molecules ({len(mols)})."
+                    )
+            elif self._is_feature_entry(pharma_spec[0]):
+                pharma_list = [list(pharma_spec) for _ in mols]
+            else:
+                if len(pharma_spec) != len(mols):
+                    raise ValueError(
+                        f"pharmacophore length ({len(pharma_spec)}) does not match number of molecules ({len(mols)})."
+                    )
+                pharma_list = []
+                for idx, item in enumerate(pharma_spec):
+                    if not isinstance(item, (list, tuple)):
+                        raise ValueError(
+                            f"Expected a list or tuple of features at pharmacophore[{idx}], got {type(item).__name__}."
+                        )
+                    pharma_list.append(list(item))
+        else:
+            raise ValueError(
+                "pharmacophore must be 'default', 'rdkit', a feature dict, or a list/tuple of features."
+            )
+
+        resolved_colors: dict[Any, Any] = dict(INTERACTIVE_COLORS)
+        if color is not None:
+            if not isinstance(color, dict):
+                raise ValueError("color must be a dictionary mapping feature names to colors.")
+            for key, value in color.items():
+                resolved_colors[key] = color_convert(value)
+
+        return mols, pharma_list, resolved_colors
+
+    def view(
+        self,
+        mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]] = None,
+        pharmacophore: Optional[Union[str, dict, list, tuple]] = None,
+        color: Optional[dict] = None,
+        labels: bool = True,
+        window: tuple = (500, 500),
+        prefix: str = "pharmacophore",
+    ):
         """
         Generate an interactive py3Dmol image in either Jupyter or Marimo Notebook of the molecule and its
-        pharmacophores. Must include a list of molecules and a list of pharmacophores generated using
-        Pharmacophore.calc_pharm().
-        :param mol: Optional[Union[list[Chem.Mol], Chem.Mol]]
-            A molecule in ROMol format. Can be a single molecule or a list of molecules.
-        :param pharmacophore: Optional[list]
-            A list containing a list of pharmacophore data generated from Pharmacophore.calc_pharm().
+        pharmacophores. Accepts a single molecule or a list/tuple of molecules together with precomputed
+        features from ``Pharmacophore.calc_pharm()`` or a feature specification (``'default'``, ``'rdkit'``,
+        or custom SMARTS dictionary).
+
+        :param mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]]
+            A molecule in ROMol format, or a list/tuple of molecules. Falls back to ``self.mol`` when ``None``.
+        :param pharmacophore: Optional[Union[str, dict, list, tuple]]
+            Precomputed pharmacophore feature list(s) from ``Pharmacophore.calc_pharm()``, or a feature
+            mode (``'default'``, ``'rdkit'``, or custom dict). Falls back to ``self.pharmacophore`` when ``None``.
         :param color: Optional[dict]
-            A dictionary containing the following: {pharmacophore:color}. The color name can be in hex code or color
-            name. If None given, will use default colors.
+            A dictionary mapping ``{feature_family: color}`` using hex codes, color names, or RGB tuples.
+            Merged onto default colors without mutating the input dictionary.
         :param labels: bool
             Whether to generate labels overlay on the pharmacophore spheres.
         :param window: tuple
-            Set the window size of the py3dmol figure.
+            Set the window size of the py3Dmol figure.
         :param prefix: str
             Set the prefix for the saved image. Only works for Marimo notebooks.
+
         :return:
+            An iframe widget in Marimo mode, or ``None`` after displaying the interactive view in Jupyter mode.
         """
         if self.type == "jupyter":
             return self._jupyter(mol, labels, color, pharmacophore, window)
@@ -322,43 +408,35 @@ class View:
         else:
             raise ValueError("Only 'jupyter' or 'marimo' accepted!")
 
-    def _jupyter(self, mol: Optional[list[Mol]], labels: bool, color: Optional[dict[Any, Any]],
-                 pharmacophore: Optional[list[Any]], window: tuple):
-        # instantiate variables
-        if pharmacophore is None:
-            pharmacophore = self.pharmacophore
+    def _jupyter(
+        self,
+        mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]],
+        labels: bool,
+        color: Optional[dict[Any, Any]],
+        pharmacophore: Optional[Union[str, dict, list, tuple]],
+        window: tuple,
+    ):
+        mols, pharma_list, resolved_colors = self._normalize_view_inputs(mol, pharmacophore, color)
 
-        # set to default or custom colors
-        if color is None:
-            color = INTERACTIVE_COLORS
-        elif isinstance(color, dict):
-            for key in color:
-                color[key] = color_convert(color[key])
-            color = color
-
-        # convert rdkit mol into mol_block
-        if not isinstance(mol, list):
-            mol = [mol]
-
-        # set vars to self for use in _render
-        self.mols = mol
-        self.pharmacophore = pharmacophore
-        self.colors = color
+        # set render state for use in _render (without mutating self.pharmacophore)
+        self.mols = mols
+        self._render_pharmacophores = pharma_list
+        self.colors = resolved_colors
         self.labels = labels
         self.window = window
 
         # skip dropdown when viewing a single molecule
-        if len(mol) == 1:
+        if len(mols) == 1:
             self._render(0)
             return
 
         # dropdown menu
         import ipywidgets as widgets
         dropdown = widgets.Dropdown(
-            options=[(f"Molecule {i + 1}", i) for i in range(len(mol))],
+            options=[(f"Molecule {i + 1}", i) for i in range(len(mols))],
             value=0,
             description="Select:",
-            style={"description_width": "initial"}
+            style={"description_width": "initial"},
         )
 
         widgets.interact(self._render, index=dropdown)
@@ -374,11 +452,7 @@ class View:
         viewer.setStyle({"stick": {}})
         viewer.zoomTo()
 
-        # map pharmacophore based on list of list inputs
-        if isinstance(self.pharmacophore[0][0], str):
-            pharma_index = self.pharmacophore  # if multiple pharmacophore is given
-        else:
-            pharma_index = self.pharmacophore[index]  # single pharmacophore
+        pharma_index = self._render_pharmacophores[index]
         # build sphere feature labels
         for feat in _build_view_feature_specs(pharma_index, self.colors):
             if feat["phi0"] is None:
@@ -412,8 +486,15 @@ class View:
 
         viewer.show()
 
-    def _marimo(self, mol: Optional[list[Mol]], labels: bool, color: Optional[dict[Any, Any]],
-                pharmacophore: Optional[list[Any]], window: tuple, prefix):
+    def _marimo(
+        self,
+        mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]],
+        labels: bool,
+        color: Optional[dict[Any, Any]],
+        pharmacophore: Optional[Union[str, dict, list, tuple]],
+        window: tuple,
+        prefix,
+    ):
         """
         Output Marimo interactive window.
         """
@@ -421,25 +502,12 @@ class View:
             import marimo as mo
         except Exception as e:
             return e
-        if not isinstance(mol, list):
-            mol = [mol]
-        if pharmacophore is None:
-            calc = Pharmacophore(features=self.pharmacophore)
-            pharmacophore = [calc.calc_pharm(mol=m) for m in mol]
-        if color is None:
-            color = INTERACTIVE_COLORS
-        elif isinstance(color, dict):
-            color = {key: color_convert(value) for key, value in color.items()}
 
-        # flatten feature list
-        if pharmacophore and pharmacophore[0] and isinstance(pharmacophore[0][0], str):
-            pharma = [pharmacophore] * len(mol)
-        else:
-            pharma = pharmacophore
+        mols, pharma_list, resolved_colors = self._normalize_view_inputs(mol, pharmacophore, color)
 
         # serialize molecule data
         data = []
-        for i, (m, feats) in enumerate(zip(mol, pharma)):
+        for i, (m, feats) in enumerate(zip(mols, pharma_list)):
             if m.GetNumConformers() == 0:
                 warnings.warn(
                     f"Molecule {i + 1} has no conformer. calc_pharm() cannot compute "
@@ -453,7 +521,7 @@ class View:
             data.append({
                 "name": f"Molecule {i + 1}",
                 "mol": Chem.MolToMolBlock(m),
-                "feats": _build_view_feature_specs(feats, color),
+                "feats": _build_view_feature_specs(feats, resolved_colors),
             })
 
         width, height = window
@@ -637,12 +705,16 @@ def _build_view_feature_specs(feats: list, colors: dict) -> list[dict]:
             phi1 = 2.0 * math.pi * (rank + 1) / k
             offset_y = int(round((rank - 0.5 * (k - 1)) * 26))
 
+        raw_color = colors.get(label)
+        if raw_color is None:
+            raw_color = "gray"
+
         specs.append({
             "label": label,
             "x": x,
             "y": y,
             "z": z,
-            "color": _css_color(colors.get(label)),
+            "color": _css_color(raw_color),
             "radius": 0.5,
             "opacity": 0.9,
             "phi0": phi0,
