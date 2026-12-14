@@ -17,14 +17,29 @@ Documentation for the project can be found [here](https://pharmacophore-toolkit.
 
 You can install the Pharmacophore-Toolkit using pip:
 
-```
+```bash
 pip install pharmacophore-toolkit
 ```
 
-Alternatively, the environment can be created by cloning the repository and then running the following conda script:
+Optional notebook extras can also be installed for JupyterLab or Marimo environments:
 
+```bash
+pip install "pharmacophore-toolkit[jupyter]"
+pip install "pharmacophore-toolkit[marimo]"
 ```
-conda env create -f environment.yaml
+
+Alternatively, you can install from source by cloning the repository and using `uv` or `pip`:
+
+```bash
+git clone https://github.com/tlint101/pharmacophore-toolkit.git
+cd pharmacophore-toolkit
+
+# Using uv (installs runtime + dev dependencies from pyproject.toml / uv.lock)
+uv sync
+
+# Or using pip (editable install, optionally with notebook extras)
+pip install -e .
+pip install -e ".[jupyter,marimo]"
 ```
 
 ## Tutorials
