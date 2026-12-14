@@ -127,7 +127,7 @@ def _compute_charges_and_lipophilicity(mol: Chem.Mol) -> tuple[Chem.Mol, np.ndar
     """
     Compute MMFF94 (Gasteiger fallback) atomic partial charges and Wildman-Crippen group logP.
 
-    Returns ``(mol_h, pos_all, q_all, rvdw_all, pos_heavy, rvdw_heavy, pos_logp_weights)``.
+    Returns ``(mol_h, pos_all, q_all, rvdw_all, pos_heavy, rvdw_heavy, signed_logp_weights)``.
     """
     mol_copy = Chem.Mol(mol)
     has_h = any(a.GetAtomicNum() == 1 for a in mol_copy.GetAtoms())
@@ -179,7 +179,7 @@ def _compute_charges_and_lipophilicity(mol: Chem.Mol) -> tuple[Chem.Mol, np.ndar
     heavy_idx_arr = np.array(heavy_indices, dtype=int)
     pos_heavy = pos_all[heavy_idx_arr]
     rvdw_heavy = rvdw_all[heavy_idx_arr]
-    lip_weights = np.maximum(group_logp[heavy_idx_arr], 0.0)
+    lip_weights = group_logp[heavy_idx_arr]
 
     return mol_h, pos_all, charges, rvdw_all, pos_heavy, rvdw_heavy, lip_weights
 
@@ -252,7 +252,7 @@ def _compute_molecule_fields(
     hydro_grid = np.zeros(shape, dtype=np.float64)
     shape_grid = np.zeros(shape, dtype=np.float64)
 
-    lip_mask = lip_weights > 1e-6
+    lip_mask = np.abs(lip_weights) > 1e-6
     pos_lip = pos_heavy[lip_mask]
     w_lip = lip_weights[lip_mask]
 
@@ -297,7 +297,7 @@ def _compute_molecule_fields(
             hydro_grid[ix] = h_slice.reshape(ny, nz)
 
     elec_grid = _gaussian_smooth_3d(elec_grid, smooth_sigma, spacing)
-    hydro_grid = _gaussian_smooth_3d(hydro_grid, smooth_sigma, spacing)
+    hydro_grid = _gaussian_smooth_3d(np.maximum(hydro_grid, 0.0), smooth_sigma, spacing)
 
     return {
         "electrostatic": elec_grid,
@@ -1059,9 +1059,12 @@ class Cliffs:
                 w_mat[i, j] = w
                 w_mat[j, i] = w
 
-        # Global series-wide SIGNED net accumulation (eliminates ElecPos/ElecNeg & HydroFav/StericUnfav overlap)
+        # Global series-wide SIGNED net accumulation (keep electrostatics, lipophilicity, and shape cleanly separated)
+        _HYDRO_SCALE_FLOOR = 0.15
+        _STERIC_SCALE_FLOOR = 0.20
         net_e_all = np.zeros(shape, dtype=np.float64)
         net_h_all = np.zeros(shape, dtype=np.float64)
+        net_s_all = np.zeros(shape, dtype=np.float64)
         total_w = 0.0
 
         for i in range(n):
@@ -1074,14 +1077,16 @@ class Cliffs:
                 dh = h_list[hi] - h_list[lo]
                 ds = s_list[hi] - s_list[lo]
                 net_e_all += w * de
-                net_h_all += w * (dh + 0.35 * ds)
+                net_h_all += w * dh
+                net_s_all += w * ds
                 total_w += w
 
         if total_w > 1e-12:
             net_e_all /= total_w
             net_h_all /= total_w
+            net_s_all /= total_w
 
-        # Optional pocket-cavity electrostatic clipping (preserves StericUnfav overlap on pocket walls)
+        # Optional pocket-cavity attenuation (preserves StericUnfav overlap on pocket walls)
         pocket_att = 1.0
         if clip_to_pocket and self.protein_path is not None and self._protein_occ_grid is not None:
             pocket_att = 1.0 - 0.85 * self._protein_occ_grid
@@ -1091,15 +1096,21 @@ class Cliffs:
         # Gentle final sculpting smoothing for clean, rounded isosurfaces
         net_e_all = _gaussian_smooth_3d(net_e_all, 0.55, self.spacing)
         net_h_all = _gaussian_smooth_3d(net_h_all, 0.55, self.spacing)
+        net_s_all = _gaussian_smooth_3d(net_s_all, 0.55, self.spacing)
 
         scale_e = max(float(np.abs(net_e_all).max()), 1e-8)
-        scale_h = max(float(np.abs(net_h_all).max()), 1e-8)
 
         if mode_clean == "consensus":
             elec_pos = np.clip(np.maximum(net_e_all, 0.0) / scale_e, 0.0, 1.0)
             elec_neg = np.clip(np.maximum(-net_e_all, 0.0) / scale_e, 0.0, 1.0)
-            hydro_fav = np.clip(np.maximum(net_h_all, 0.0) / scale_h, 0.0, 1.0)
-            steric_unfav = np.clip(np.maximum(-net_h_all, 0.0) / scale_h, 0.0, 1.0)
+            raw_hydro_fav = np.maximum(net_h_all, 0.0)
+            raw_steric_unfav = np.maximum(-net_s_all, 0.0)
+            scale_h = max(float(raw_hydro_fav.max()), _HYDRO_SCALE_FLOOR)
+            scale_s = max(float(raw_steric_unfav.max()), _STERIC_SCALE_FLOOR)
+            hf_norm = np.clip(raw_hydro_fav / scale_h, 0.0, 1.0)
+            su_norm = np.clip(raw_steric_unfav / scale_s, 0.0, 1.0)
+            hydro_fav = np.where(hf_norm >= su_norm, hf_norm, 0.0)
+            steric_unfav = np.where(su_norm > hf_norm, su_norm, 0.0)
         else:
             # Focus-molecule signed cliffs calibrated to the exact dataset-wide peak across all molecules
             # so flat-SAR molecules shrink and extreme cliffs peak cleanly at 1.0 without engulfing the ligand
@@ -1109,34 +1120,44 @@ class Cliffs:
                     if i == j or w_mat[i, j] <= 0.0:
                         continue
                     signed_w[i, j] = w_mat[i, j] if self._activities[i] >= self._activities[j] else -w_mat[i, j]
-            coef = np.diag(signed_w.sum(axis=1)) - signed_w  # (n, n): row k computes sum_j w_kj (F_hi - F_lo)
+            w_row_scale = max(float(w_mat.sum(axis=1).max()), 1e-12)
+            coef = (np.diag(signed_w.sum(axis=1)) - signed_w) / w_row_scale  # (n, n) in consensus units
 
             e_mat = np.stack([e.ravel() for e in e_list], axis=0)  # (n, V)
-            h_mat = np.stack([(h + 0.35 * s).ravel() for h, s in zip(h_list, s_list)], axis=0)  # (n, V)
+            h_mat = np.stack([h.ravel() for h in h_list], axis=0)  # (n, V)
+            s_mat = np.stack([s.ravel() for s in s_list], axis=0)  # (n, V)
 
             all_net_e = (coef @ e_mat).reshape((n,) + shape)
             all_net_h = (coef @ h_mat).reshape((n,) + shape)
+            all_net_s = (coef @ s_mat).reshape((n,) + shape)
             if clip_to_pocket and self.protein_path is not None and self._protein_occ_grid is not None:
                 all_net_e = all_net_e * pocket_att[None, ...]
                 all_net_h = np.where(all_net_h > 0.0, all_net_h * pocket_att[None, ...], all_net_h)
 
             mol_scale_e = 1e-8
-            mol_scale_h = 1e-8
+            mol_scale_h = _HYDRO_SCALE_FLOOR
+            mol_scale_s = _STERIC_SCALE_FLOOR
             net_e_m = None
             net_h_m = None
+            net_s_m = None
             for k in range(n):
                 se_k = _gaussian_smooth_3d(all_net_e[k], 0.55, self.spacing)
                 sh_k = _gaussian_smooth_3d(all_net_h[k], 0.55, self.spacing)
+                ss_k = _gaussian_smooth_3d(all_net_s[k], 0.55, self.spacing)
                 mol_scale_e = max(mol_scale_e, float(np.abs(se_k).max()))
-                mol_scale_h = max(mol_scale_h, float(np.abs(sh_k).max()))
+                mol_scale_h = max(mol_scale_h, float(np.maximum(sh_k, 0.0).max()))
+                mol_scale_s = max(mol_scale_s, float(np.maximum(-ss_k, 0.0).max()))
                 if k == focus_idx:
                     net_e_m = se_k
                     net_h_m = sh_k
+                    net_s_m = ss_k
 
             elec_pos = np.clip(np.maximum(net_e_m, 0.0) / mol_scale_e, 0.0, 1.0)
             elec_neg = np.clip(np.maximum(-net_e_m, 0.0) / mol_scale_e, 0.0, 1.0)
-            hydro_fav = np.clip(np.maximum(net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
-            steric_unfav = np.clip(np.maximum(-net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
+            hf_norm = np.clip(np.maximum(net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
+            su_norm = np.clip(np.maximum(-net_s_m, 0.0) / mol_scale_s, 0.0, 1.0)
+            hydro_fav = np.where(hf_norm >= su_norm, hf_norm, 0.0)
+            steric_unfav = np.where(su_norm > hf_norm, su_norm, 0.0)
 
         # Active Fields (potency-weighted average emphasizing most active compounds)
         a_min = float(self._activities.min())
