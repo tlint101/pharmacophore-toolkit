@@ -19,7 +19,7 @@ from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
 from pharmacophore._utils import color_convert
 from pharmacophore import Pharmacophore
 from rdkit import Chem
-from rdkit.Chem import rdDepictor, AllChem, Mol, rdFingerprintGenerator
+from rdkit.Chem import rdDepictor, rdFingerprintGenerator
 from rdkit.Chem.Draw import rdMolDraw2D, SimilarityMaps
 from rdkit.Chem.Draw.MolDrawing import DrawingOptions
 
@@ -212,34 +212,36 @@ class Draw:
     def atom_number(self, mol: Optional[Chem.Mol] = None, label: str = "atomNote", size: tuple = (300, 300)):
         """
         Draw query molecule with labeled RDKit atom indices.
-        :param mol: Chem.Mol
-            A molecule in ROMol format.
+
+        :param mol: Optional[Chem.Mol]
+            A molecule in ROMol format. Falls back to ``self.mol`` when ``None``.
         :param label: str
-            Determines which style to label the molecule. Defaults to atomNote. In total, can use 'atomNote',
-            'atomLabel', and 'molAtomMapNumber'.
+            Determines which style to label the molecule. Defaults to ``'atomNote'``.
+            Accepts ``'atomNote'``, ``'atomLabel'``, or ``'molAtomMapNumber'``.
         :param size: tuple
-            Determine the size of the molecule to draw.
-        :return:
+            Determine the size of the molecule image to draw.
+
+        :return: PIL.Image.Image
+            2D depiction of the molecule with RDKit atom indices labeled.
         """
-        # set instance variable
         if mol is None:
             mol = self.mol
+        if mol is None:
+            raise ValueError("mol cannot be None.")
 
-        # Check if 2D coordinates are missing, and compute them if necessary. This will also strip away 3D coordinates.
-        if not mol.GetNumConformers() or mol.GetConformer().Is3D():
-            AllChem.Compute2DCoords(mol)
+        if label not in ("atomNote", "atomLabel", "molAtomMapNumber"):
+            raise ValueError("Only 'atomNote', 'atomLabel', and 'molAtomMapNumber' accepted!")
 
-        # get atom indices
-        for atom in mol.GetAtoms():
-            if label == 'atomNote' or label == 'atomLabel' or label == 'molAtomMapNumber':
-                atom.SetProp(label, str(atom.GetIdx()))
-            else:
-                raise ValueError("Only 'atomNote', 'atomLabel', and 'molAtomMapNumber' accepted!")
+        # Work on a copy so caller's 3D conformer and atom properties are never mutated in place
+        mol_copy = Chem.Mol(mol)
 
-        # draw molecule
-        img = Chem.Draw.MolToImage(mol, size=size)
+        if not mol_copy.GetNumConformers() or mol_copy.GetConformer().Is3D():
+            rdDepictor.Compute2DCoords(mol_copy)
 
-        return img
+        for atom in mol_copy.GetAtoms():
+            atom.SetProp(label, str(atom.GetIdx()))
+
+        return Chem.Draw.MolToImage(mol_copy, size=size)
 
     def similarity_maps(self, refmol: Chem.Mol = None, querymol: Chem.Mol = None, radius: int = 2, nbits: int = 2048,
                         fpType: str = 'bv', cmap: Optional[Union[str, list]] = None, savepath: str = None):
