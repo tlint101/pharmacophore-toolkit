@@ -2367,7 +2367,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=2.0.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "py3dmol", specifier = ">=2.4.2" },
-    { name = "rdkit", specifier = ">=2024.3.5" },
+    { name = "rdkit", specifier = ">=2025.9.6" },
     { name = "tqdm", specifier = ">=4.60.0" },
 ]
 provides-extras = ["jupyter", "marimo"]
