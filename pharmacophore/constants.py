@@ -69,26 +69,26 @@ FEATURES = {
         "[#16!H0]",                                 # sulfur atom
     ],
     "Acceptor": [
-        "[#7&!$([nX3])&!$([NX3]-*=[!#6])&!$([NX3]-[a])&!$([NX4])&!$(N=C([C,N])N)]",  # amines / non-aromatic ring N
-        "[$([O])&!$([OX2](C)C=O)&!$(*(~a)~a)]",                                      # hydroxyl or ether
+        "[#7&!$([nX3])&!$([NX3]-*=[!#6])&!$([NX3]-[a])&!$([NX4])&!$([#7+])&!$(N=C([C,N])N)]",  # amines / non-aromatic ring N
+        "[$([O])&!$([OX2]([#6])C=O)&!$(*(~a)~a)]",                                             # hydroxyl or ether
     ],
     "Aromatic": [
         "a1aaaaa1",                           # six-membered aromatic ring
         "a1aaaa1",                            # five-membered aromatic ring
-        "[#6]1[#6]=[#6][#6]=[#7]1",           # fused pyrrole ring
+        "[#6]:1:[#6]:[#6]:[#6]:[#7]:1",       # fused pyrrole ring
         "[#6]:1:[#6]:[#6]:[#6]:[#6]:[#7]:1",  # fused pyridine ring
     ],
     "Hydrophobe": [
-        "a1aaaaa1",        # six-membered aromatic ring
-        "a1aaaa1",         # five-membered aromatic ring
-        "*~1~*~*~*~*~*~1", # six-membered ring, any atom, any bond
-        "*~1~*~*~*~*~1",   # five-membered ring, any atom, any bond
+        "a1aaaaa1",                           # six-membered aromatic ring
+        "a1aaaa1",                            # five-membered aromatic ring
+        "[#6]~1~[#6]~[#6]~[#6]~[#6]~[#6]~1",  # six-membered carbon ring
+        "[#6]~1~[#6]~[#6]~[#6]~[#6]~1",       # five-membered carbon ring
         # methyl, methylene, methine, halogens
         "[$([CH3X4,CH2X3,CH1X2,F,Cl,Br,I])&!$(**[CH3X4,CH2X3,CH1X2,F,Cl,Br,I])]",
         # terminal methyl, methylene, methine clusters
         "[$(*([CH3X4,CH2X3,CH1X2,F,Cl,Br,I])[CH3X4,CH2X3,CH1X2,F,Cl,Br,I])&!$(*([CH3X4,CH2X3,CH1X2,F,Cl,Br,I])([CH3X4,CH2X3,CH1X2,F,Cl,Br,I])[CH3X4,CH2X3,CH1X2,F,Cl,Br,I])]([CH3X4,CH2X3,CH1X2,F,Cl,Br,I])[CH3X4,CH2X3,CH1X2,F,Cl,Br,I]",
-        "[CH3]",           # terminal methyl group
-        "[CH2]~*~!@[*1]",  # terminal methylene group not in a ring
+        "[CH3]",                              # terminal methyl group
+        "[CH2X3;!R]",                         # terminal methylene group not in a ring
     ],
 }
 

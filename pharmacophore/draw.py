@@ -30,7 +30,7 @@ class Draw:
 
     def draw_pharm(
         self,
-        mol: Chem.Mol,
+        mol: Optional[Chem.Mol] = None,
         features: Optional[Union[str, dict]] = None,
         color: Optional[dict] = None,
         savepath: Optional[str] = None,
@@ -38,7 +38,7 @@ class Draw:
         """
         Draw a 2D pharmacophore image.
 
-        :param mol: Chem.Mol
+        :param mol: Optional[Chem.Mol]
             A molecule in ROMol format. Falls back to ``self.mol`` when ``None``.
         :param features: Optional[Union[str, dict]]
             Determines which feature algorithm to use: ``'default'``, ``'rdkit'``, or a custom
@@ -68,9 +68,8 @@ class Draw:
         # validate and merge custom colors without mutating caller dict
         color_palette = resolve_color_palette(FEATURE_COLORS, color)
 
-        # work on a copy. Compute2DCoords replaces the conformer and the atomLabel props below are
-        # permanent, so operating on the input would strip the caller's molecule of its 3D
-        # coordinates and leave labels behind on it
+        # work on a copy. Compute2DCoords replaces the conformer, so operating on the input
+        # would strip the caller's molecule of its 3D coordinates
         mol = Chem.Mol(mol)
 
         # flatten molecule into 2D before calculating features so 0-conformer SMILES mols
@@ -112,9 +111,6 @@ class Draw:
         drawer.drawOptions().splitBonds = False
         drawer.drawOptions().fillHighlights = True
 
-        # get atom label
-        for atom in mol.GetAtoms():
-            atom.SetProp("atomLabel", atom.GetSymbol())
         drawer.DrawMoleculeWithHighlights(
             mol, "", dict(atom_highlights), {}, highlight_rads, {}
         )

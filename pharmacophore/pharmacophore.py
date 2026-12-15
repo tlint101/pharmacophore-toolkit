@@ -69,86 +69,111 @@ class Pharmacophore:
 
         return mol_list
 
-    def feature_types(self, features: Optional[Union[str, dict]] = None):
+    def feature_types(self, features: Optional[Union[str, dict]] = None) -> str:
         """
-        Output feature types that will be displayed in the pharmacophore model. This will default to 'default' settings.
-        However, default RDKit features can also be used or a dictionary containing a dictionary of features with SMARTS
-        string can be used.
-        :param features: Optional[Union[str, dict]]
-            The feature type to be used in the pharmacophore model. This will default to "default" settings. Using
-            "rdkit" will set the model to default RDKit features. Custom features can be used by giving a dictionary
-            with feature:list pair, where the list contains SMARTS string for a given feature.
+        Output feature types that will be displayed in the pharmacophore model. Defaults to ``'default'`` settings;
+        also supports ``'rdkit'`` or a custom ``{feature: [SMARTS, ...]}`` dictionary.
 
-        :return:
+        :param features: Optional[Union[str, dict]]
+            The feature type to be used in the pharmacophore model. Defaults to ``self.features`` when ``None``.
+            Accepts ``'default'``, ``'rdkit'``, or a dictionary mapping feature names to lists of SMARTS strings.
+
+        :return: str
+            Formatted description of the selected feature families.
         """
-        # set instance variable
         if features is None:
             features = self.features
 
-        global phrase
         if features == "default":
-            phrase = f"Default features: \n('Donor', 'Acceptor', 'Aromatic', 'Hydrophobe')"
-        elif features == "rdkit":
-            phrase = f"Default features from RDKit: \n{feature_factory.GetFeatureFamilies()}"
-        elif isinstance(features, dict):
-            phrase = f"Custom features: \n{list(features.keys())}"
+            return "Default features: \n('Donor', 'Acceptor', 'Aromatic', 'Hydrophobe')"
+        if features == "rdkit":
+            return f"Default features from RDKit: \n{feature_factory.GetFeatureFamilies()}"
+        if isinstance(features, dict):
+            return f"Custom features: \n{list(features.keys())}"
+        raise ValueError("Only 'default', 'rdkit', or custom features as dictionary are supported!")
 
-        return phrase
-
-    def to_df(self, mols: Optional[list] = None, mol_name: Optional[list] = None,
-              features: Optional[Union[str, dict]] = None):
+    def to_df(
+        self,
+        mols: Optional[Union[Chem.Mol, list[Chem.Mol]]] = None,
+        mol_name: Optional[Union[str, list[str]]] = None,
+        features: Optional[Union[str, dict]] = None,
+    ) -> pd.DataFrame:
         """
-        From a list of ``Chem.Mol`` objects and optional molecule names, create a DataFrame displaying
-        matching feature counts per molecule. Defaults to ``"default"`` settings; also accepts
-        ``"rdkit"`` or a custom ``{feature: [SMARTS, ...]}`` dictionary.
+        From a molecule or sequence of ``Chem.Mol`` objects and optional molecule names, create a DataFrame
+        displaying matching feature counts per molecule. Defaults to ``"default"`` settings; also accepts
+        ``"rdkit"`` or a custom ``{feature: [SMARTS, ...]}`` dictionary without mutating ``self.features``.
 
-        :param mols: Optional[list]
-            A list containing molecules in ``Chem.Mol`` format.
-        :param mol_name: Optional[list]
-            A list containing names of molecules.
+        :param mols: Optional[Union[Chem.Mol, list[Chem.Mol]]]
+            A ``Chem.Mol`` object or sequence of ``Chem.Mol`` objects.
+        :param mol_name: Optional[Union[str, list[str]]]
+            Optional molecule name or sequence of names matching ``mols``.
         :param features: Optional[Union[str, dict]]
-            The feature type to be used in the pharmacophore model (``"default"``, ``"rdkit"``,
-            or a custom ``{feature: [SMARTS, ...]}`` dictionary).
+            The feature type to be used for this call (``"default"``, ``"rdkit"``,
+            or a custom ``{feature: [SMARTS, ...]}`` dictionary). Falls back to ``self.features``
+            when ``None``.
 
         :return: pandas.DataFrame
             Feature-frequency table with feature families as rows and molecules as columns.
         """
+        if mols is None:
+            raise ValueError("mols cannot be None.")
+        if isinstance(mols, Chem.Mol):
+            mol_list = [mols]
+        elif isinstance(mols, (str, bytes)):
+            raise ValueError("mols must be an RDKit Chem.Mol or a sequence of Chem.Mol objects.")
+        else:
+            try:
+                mol_list = list(mols)
+            except TypeError as exc:
+                raise ValueError("mols must be an RDKit Chem.Mol or a sequence of Chem.Mol objects.") from exc
+
+        for idx, m in enumerate(mol_list):
+            if not isinstance(m, Chem.Mol):
+                raise ValueError(f"Expected RDKit Chem.Mol at mols[{idx}], got {type(m).__name__}.")
+
+        if mol_name is None:
+            resolved_names = [f"Mol{x}" for x in range(len(mol_list))]
+        elif isinstance(mol_name, str):
+            resolved_names = [mol_name]
+        else:
+            try:
+                resolved_names = list(mol_name)
+            except TypeError as exc:
+                raise ValueError("mol_name must be a string or a sequence of strings.") from exc
+
+        if len(resolved_names) != len(mol_list):
+            raise ValueError(
+                f"Length of mol_name ({len(resolved_names)}) must match number of molecules ({len(mol_list)})."
+            )
+
         if features is None:
             features = self.features
 
-        molecule_feature_frequencies = []
-
-        if features == 'rdkit':
-            for mol in mols:
-                feats = [feature.GetFamily() for feature in feature_factory.GetFeaturesForMol(mol)]
-                feature_frequency = collections.Counter(feats)
-                molecule_feature_frequencies.append(feature_frequency)
-
-        elif features == 'default':
-            for mol in mols:
-                feats = self._calc_pharmacophore(mol, require_conformer=False)
-                feature_frequency = collections.Counter(feat[0] for feat in feats)
-                molecule_feature_frequencies.append(feature_frequency)
-
-        elif isinstance(features, dict):
-            self.features = features
-            for mol in mols:
-                feats = self._calc_pharmacophore(mol, features, require_conformer=False)
-                feature_frequency = collections.Counter(feat[0] for feat in feats)
-                molecule_feature_frequencies.append(feature_frequency)
-
-        else:
+        if features not in ("default", "rdkit") and not isinstance(features, dict):
             raise ValueError("Only 'default', 'rdkit', or custom features as dictionary are supported!")
 
-        # check if mol_name is given
-        if mol_name is None:
-            mol_name = [f"Mol{x}" for x in range(len(mols))]
+        if len(mol_list) == 0:
+            return pd.DataFrame()
+
+        molecule_feature_frequencies = []
+        if features == "rdkit":
+            for mol in mol_list:
+                feats = [feature.GetFamily() for feature in feature_factory.GetFeaturesForMol(mol)]
+                molecule_feature_frequencies.append(collections.Counter(feats))
+        elif features == "default":
+            for mol in mol_list:
+                feats = self._calc_pharmacophore(mol, require_conformer=False)
+                molecule_feature_frequencies.append(collections.Counter(feat[0] for feat in feats))
+        else:
+            for mol in mol_list:
+                feats = self._calc_pharmacophore(mol, features, require_conformer=False)
+                molecule_feature_frequencies.append(collections.Counter(feat[0] for feat in feats))
 
         # reformat table and rename columns to molecule list
         df = pd.DataFrame(molecule_feature_frequencies)
         feature_frequencies_df = df.transpose()
         feature_frequencies_df = feature_frequencies_df.fillna(0).astype(int)
-        feature_frequencies_df = feature_frequencies_df.set_axis(mol_name, axis=1)
+        feature_frequencies_df = feature_frequencies_df.set_axis(resolved_names, axis=1)
 
         return feature_frequencies_df
 
@@ -497,15 +522,35 @@ def _write_single_features_pml(
             if fam not in resolved_colors:
                 resolved_colors[fam] = (0.5, 0.5, 0.5)
 
-        emitted_color_names: set[str] = set()
+        used_color_names_lower: set[str] = set()
         family_color_name: dict[str, str] = {}
         for fam, rgb in resolved_colors.items():
             safe_fam = sanitize_pymol_name(fam, fallback="Feature")
-            cname = f"{mol_prefix}_{safe_fam.lower()}_color"
+            base_cname = f"{mol_prefix}_{safe_fam.lower()}_color"
+            cname = base_cname
+            suffix = 2
+            while cname.lower() in used_color_names_lower:
+                cname = f"{base_cname}_{suffix}"
+                suffix += 1
+            used_color_names_lower.add(cname.lower())
             family_color_name[fam] = cname
-            if cname not in emitted_color_names:
-                emitted_color_names.add(cname)
-                f.write(f"set_color {cname}, [{rgb[0]:.4f}, {rgb[1]:.4f}, {rgb[2]:.4f}]\n")
+            f.write(f"set_color {cname}, [{rgb[0]:.4f}, {rgb[1]:.4f}, {rgb[2]:.4f}]\n")
+
+        used_obj_prefixes_lower: set[str] = set()
+        family_obj_prefix: dict[str, str] = {}
+        for feat in feature_list:
+            fam = str(feat[0])
+            if fam in family_obj_prefix:
+                continue
+            safe_fam = sanitize_pymol_name(fam, fallback="Feature")
+            base_prefix = f"{mol_prefix}_{safe_fam}"
+            prefix = base_prefix
+            suffix = 2
+            while prefix.lower() in used_obj_prefixes_lower:
+                prefix = f"{base_prefix}_{suffix}"
+                suffix += 1
+            used_obj_prefixes_lower.add(prefix.lower())
+            family_obj_prefix[fam] = prefix
 
         feature_counts: dict[str, int] = {}
         coord_groups: dict[tuple[float, float, float], list[int]] = {}
@@ -513,26 +558,28 @@ def _write_single_features_pml(
             coord_key = (round(float(feat[2]), 3), round(float(feat[3]), 3), round(float(feat[4]), 3))
             coord_groups.setdefault(coord_key, []).append(idx)
 
-        single_families: list[tuple[str, str]] = []
-        seen_single_families: set[str] = set()
+        family_single_objects: dict[str, list[str]] = {}
+        used_obj_names_lower: set[str] = set()
         group_members: list[str] = []
         split_specs = []
 
         for idx, feat in enumerate(feature_list):
             feature = str(feat[0])
-            safe_feat = sanitize_pymol_name(feature, fallback="Feature")
-            feature_counts[safe_feat] = feature_counts.get(safe_feat, 0) + 1
-            count = feature_counts[safe_feat]
+            feature_counts[feature] = feature_counts.get(feature, 0) + 1
+            count = feature_counts[feature]
             pos_x, pos_y, pos_z = feat[2], feat[3], feat[4]
-            obj_name = f"{mol_prefix}_{safe_feat}_{count}"
+            obj_name = f"{family_obj_prefix[feature]}_{count}"
+            while obj_name.lower() in used_obj_names_lower:
+                count += 1
+                feature_counts[feature] = count
+                obj_name = f"{family_obj_prefix[feature]}_{count}"
+            used_obj_names_lower.add(obj_name.lower())
             group_members.append(obj_name)
             coord_key = (round(float(pos_x), 3), round(float(pos_y), 3), round(float(pos_z), 3))
             group = coord_groups[coord_key]
             if len(group) == 1:
                 f.write(f"pseudoatom {obj_name}, pos=[{pos_x}, {pos_y}, {pos_z}]\n")
-                if safe_feat not in seen_single_families:
-                    seen_single_families.add(safe_feat)
-                    single_families.append((safe_feat, family_color_name[feature]))
+                family_single_objects.setdefault(feature, []).append(obj_name)
             else:
                 rank = group.index(idx)
                 k = len(group)
@@ -542,16 +589,17 @@ def _write_single_features_pml(
                 split_specs.append((obj_name, float(pos_x), float(pos_y), float(pos_z), rgb, phi0, phi1))
 
         f.write("\n")
-        for safe_feat, cname in single_families:
-            pattern = f"{mol_prefix}_{safe_feat}_*"
+        for feature, objs in family_single_objects.items():
+            cname = family_color_name[feature]
+            sel = objs[0] if len(objs) == 1 else " or ".join(objs)
             if type == "sphere":
-                f.write(f"show spheres, {pattern}\n")
-                f.write(f"color {cname}, {pattern}\n")
-                f.write(f"set sphere_scale, {sphere_size}, {pattern}\n\n")
+                f.write(f"show spheres, {sel}\n")
+                f.write(f"color {cname}, {sel}\n")
+                f.write(f"set sphere_scale, {sphere_size}, {sel}\n\n")
             elif type == "surface":
-                f.write(f"show surface, {pattern}\n")
-                f.write(f"color {cname}, {pattern}\n")
-                f.write(f"set transparency, {transparency}, {pattern}\n\n")
+                f.write(f"show surface, {sel}\n")
+                f.write(f"color {cname}, {sel}\n")
+                f.write(f"set transparency, {transparency}, {sel}\n\n")
 
         if split_specs:
             f.write(
