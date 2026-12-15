@@ -3969,8 +3969,10 @@ def _protein_pos_neg_atom_names(res: dict) -> tuple[set[str], set[str]]:
     canon = res["residue_name"]
     pdb_res = res["pdb_residue_name"]
     pos_names = set(PROTEIN_POS_ATOMS.get(canon, ()))
-    if pdb_res == "HIP":
+    if pdb_res in ("HIP", "HSP"):
         pos_names.update({"ND1", "NE2"})
+    if pdb_res == "LYN":
+        pos_names.clear()
     neg_names = set(PROTEIN_NEG_ATOMS.get(canon, ()))
     if pdb_res in ("ASH", "GLH"):
         neg_names.clear()
@@ -3980,11 +3982,12 @@ def _protein_pos_neg_atom_names(res: dict) -> tuple[set[str], set[str]]:
 def _protein_pi_cation_names(res: dict) -> set[str]:
     """Return PDB atom names of protein cationic centers capable of PiCation interactions."""
     canon = res["residue_name"]
+    pdb_res = res["pdb_residue_name"]
     if canon == "LYS":
-        return {"NZ"}
+        return set() if pdb_res == "LYN" else {"NZ"}
     if canon == "ARG":
         return {"CZ"}
-    if res["pdb_residue_name"] == "HIP":
+    if pdb_res in ("HIP", "HSP"):
         return {"ND1", "NE2"}
     return set()
 
@@ -4795,8 +4798,10 @@ def _protein_hbond_role(
     if atom_name in ("O", "OXT"):
         return False, True, True
 
+    if canonical_res == "LYS" and atom_name == "NZ":
+        return (True, True, False) if pdb_res == "LYN" else (True, False, False)
+
     pure_donors = {
-        ("LYS", "NZ"),
         ("ARG", "NE"), ("ARG", "NH1"), ("ARG", "NH2"),
         ("TRP", "NE1"),
         ("ASN", "ND2"),
@@ -4824,12 +4829,22 @@ def _protein_hbond_role(
     if canonical_res == "HIS" and atom_name in ("ND1", "NE2"):
         if any(nbr.GetAtomicNum() == 1 for nbr in atom.GetNeighbors()):
             return True, False, False
-        if pdb_res == "HIP":
+        if pdb_res in ("HIP", "HSP"):
             return True, False, False
-        if pdb_res == "HID":
+        if pdb_res in ("HID", "HSD"):
             return atom_name == "ND1", atom_name == "NE2", False
-        if pdb_res == "HIE":
+        if pdb_res in ("HIE", "HSE"):
             return atom_name == "NE2", atom_name == "ND1", False
+        partner_name = "NE2" if atom_name == "ND1" else "ND1"
+        for nb in atom.GetNeighbors():
+            for nb2 in nb.GetNeighbors():
+                if nb2.GetIdx() == atom.GetIdx() or nb2.GetAtomicNum() != 7:
+                    continue
+                nb2_info = nb2.GetPDBResidueInfo()
+                if nb2_info is not None and nb2_info.GetName().strip().upper() != partner_name:
+                    continue
+                if any(h.GetAtomicNum() == 1 for h in nb2.GetNeighbors()):
+                    return False, True, False
         return True, True, False
 
     return False, False, False
