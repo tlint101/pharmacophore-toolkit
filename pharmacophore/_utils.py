@@ -3,26 +3,82 @@ Shared internal utilities for color conversion, PyMOL script generation, and ato
 """
 
 import json
+import math
 import os
 import re
+from collections.abc import Sequence
 from typing import Optional, Union
 
 import matplotlib.colors as mcolors
+import numpy as np
 from rdkit import Chem
 
 
-def color_convert(color: Optional[str] = None) -> tuple[float, float, float]:
+def _contains_bool(value) -> bool:
+    """Return True if ``value`` is a boolean or a sequence/array containing any boolean element."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype == np.bool_ or any(_contains_bool(x) for x in value.flat)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return any(_contains_bool(x) for x in value)
+    return False
+
+
+def color_convert(color: Union[str, Sequence[float]]) -> tuple[float, float, float]:
     """
-    Convert a CSS color name, hex string, or RGB tuple to a normalized (r, g, b) float tuple.
-    :param color: Optional[str]
-        Color to convert to RGB. Can be a hex string, CSS color name, or RGB sequence.
+    Convert a CSS color name, hex string, or RGB(A) sequence to a normalized ``(r, g, b)`` float tuple.
+
+    :param color: Union[str, Sequence[float]]
+        Color to convert to RGB. Accepts a CSS color name, hex string, or 3-/4-element sequence/array
+        with finite channel values in ``[0.0, 1.0]``.
+
     :return: tuple[float, float, float]
-        Normalized RGB tuple with channel values in [0.0, 1.0].
+        Normalized RGB tuple with channel values in ``[0.0, 1.0]``.
     """
+    if color is None or _contains_bool(color):
+        raise ValueError(f"{color!r} is not a valid color!")
     try:
-        return tuple(float(c) for c in mcolors.to_rgb(color))
+        rgba = mcolors.to_rgba(color)
     except (ValueError, TypeError) as exc:
-        raise ValueError(f"{color} is not a valid color!") from exc
+        raise ValueError(f"{color!r} is not a valid color!") from exc
+    if any(not math.isfinite(float(c)) or not (0.0 <= float(c) <= 1.0) for c in rgba):
+        raise ValueError(f"{color!r} is not a valid color!")
+    return (float(rgba[0]), float(rgba[1]), float(rgba[2]))
+
+
+def resolve_color_palette(
+    base_palette: dict,
+    color: Optional[dict],
+    *,
+    normalize_base: bool = True,
+) -> dict:
+    """
+    Copy ``base_palette`` and merge optional validated color overrides without mutating inputs.
+
+    :param base_palette: dict
+        Default mapping of names to colors.
+    :param color: Optional[dict]
+        Optional mapping of names to CSS color names, hex strings, or RGB(A) sequences.
+    :param normalize_base: bool
+        If True (default), normalize ``base_palette`` values to ``(r, g, b)`` float tuples;
+        if False, preserve ``base_palette`` values as-is.
+
+    :return: dict
+        Resolved color palette dictionary.
+    """
+    palette = (
+        {k: color_convert(v) for k, v in base_palette.items()}
+        if normalize_base
+        else dict(base_palette)
+    )
+    if color is None:
+        return palette
+    if not isinstance(color, dict):
+        raise ValueError("color must be a dict mapping names to colors.")
+    for key, val in color.items():
+        palette[key] = color_convert(val)
+    return palette
 
 
 def rgb_to_hex(rgb: tuple[float, float, float], uppercase: bool = False) -> str:

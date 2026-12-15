@@ -58,6 +58,7 @@ from pharmacophore._utils import (
     import_marimo,
     is_hbond_acceptor_nitrogen,
     json_for_script,
+    resolve_color_palette,
     resolve_pml_output_paths,
     rgb_to_hex as _rgb_to_hex,
     sanitize_pymol_name,
@@ -824,7 +825,7 @@ class PLI:
             if not isinstance(data, pd.DataFrame):
                 raise TypeError("data must be a pandas DataFrame.")
 
-        palette = _resolve_color_palette(PROLIG_COLORS, color)
+        palette = resolve_color_palette(PROLIG_COLORS, color)
         if "name" in data.columns:
             mol_labels = data["name"].astype(str).tolist()
         elif "mol_name" in data.columns:
@@ -1109,15 +1110,7 @@ class PLI:
                 f"Invalid pocket_repr={pocket_repr!r}. Only 'lines', 'sticks', or None are supported."
             )
 
-        palette = {k: list(v) for k, v in PML_COLORS.items()}
-        if color is not None:
-            if not isinstance(color, dict):
-                raise ValueError("color must be a dictionary mapping interaction types to colors.")
-            for key, val in color.items():
-                if isinstance(val, (tuple, list)) and len(val) in (3, 4):
-                    palette[key] = [float(val[0]), float(val[1]), float(val[2])]
-                else:
-                    palette[key] = list(color_convert(val))
+        palette = resolve_color_palette(PML_COLORS, color)
 
         if mol is None:
             indices = list(range(len(self._ligand_entries)))
@@ -1522,7 +1515,7 @@ class PLI:
                 figsize=plot_figsize,
             )
 
-        palette = _resolve_color_palette(PLI_COLORS, color)
+        palette = resolve_color_palette(PLI_COLORS, color)
         ax_pos, ax_w_in, ax_h_in = _resolve_pli_axes_box(plot_figsize)
         target_aspect = ax_w_in / ax_h_in
 
@@ -4055,21 +4048,6 @@ def _parse_residue_tag_sort_key(res_tag: str) -> tuple:
     return (int(res_num_str), suffix, res_name, str(res_tag))
 
 
-def _resolve_color_palette(base_palette: dict, color: Optional[dict]) -> dict[str, tuple[float, float, float]]:
-    """Copy base_palette and apply optional RGB tuple or hex/named color overrides."""
-    palette = {k: tuple(float(c) for c in v[:3]) for k, v in base_palette.items()}
-    if color is None:
-        return palette
-    if not isinstance(color, dict):
-        raise ValueError("color must be a dictionary mapping interaction types to colors.")
-    for key, val in color.items():
-        if isinstance(val, (tuple, list)) and len(val) in (3, 4):
-            palette[key] = tuple(float(c) for c in val[:3])
-        else:
-            palette[key] = tuple(color_convert(val))
-    return palette
-
-
 def _resolve_pli_axes_box(
     figsize: tuple[float, float],
 ) -> tuple[list[float], float, float]:
@@ -4266,7 +4244,7 @@ def _write_single_pli_pml(
     dash_gap: Optional[float],
     dash_width: Optional[float],
     dash_radius: Optional[float],
-    palette: dict[str, list[float]],
+    palette: dict[str, tuple[float, float, float]],
     verbose: bool = True,
 ) -> None:
     """Write a PyMOL ``.pml`` script for the currently active ligand in ``pli``."""
@@ -4476,7 +4454,7 @@ def _prepare_view_payload(
     name: Optional[str] = None,
 ) -> dict:
     """Build backend-neutral 3D receptor/ligand/interaction geometry specs for PLI.view()."""
-    palette = _resolve_color_palette(PLI_COLORS, color)
+    palette = resolve_color_palette(PLI_COLORS, color)
     if include_pdb and pdb_data is None:
         with open(pli.protein_pdb, "r") as f:
             pdb_data = f.read()
@@ -6105,16 +6083,6 @@ def _draw_pli_legend(ax, present_types: set[str], palette: dict) -> None:
         )
 
 
-def _to_rgb3(val) -> tuple[float, float, float]:
-    """Convert an RGB(A) sequence or Matplotlib color string into a validated 3-float RGB tuple."""
-    if isinstance(val, (tuple, list)) and len(val) in (3, 4) and all(isinstance(x, (int, float)) for x in val):
-        rgb = tuple(float(c) for c in val[:3])
-        if any(c < 0.0 or c > 1.0 for c in rgb):
-            raise ValueError(f"RGB channel values must lie in [0, 1], got {val!r}.")
-        return rgb
-    return tuple(float(c) for c in color_convert(val))
-
-
 def _resolve_circle_palettes(
     color: Optional[dict],
 ) -> tuple[dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]], dict[str, tuple[float, float, float]]]:
@@ -6142,10 +6110,10 @@ def _resolve_circle_palettes(
                 and len(val) == 2
                 and not all(isinstance(x, (int, float)) for x in val)
             ):
-                fill_rgb = _to_rgb3(val[0])
-                border_rgb = _to_rgb3(val[1])
+                fill_rgb = color_convert(val[0])
+                border_rgb = color_convert(val[1])
             else:
-                base_rgb = _to_rgb3(val)
+                base_rgb = color_convert(val)
                 lum = 0.299 * base_rgb[0] + 0.587 * base_rgb[1] + 0.114 * base_rgb[2]
                 if lum > 0.78:
                     fill_rgb = base_rgb
@@ -6157,7 +6125,7 @@ def _resolve_circle_palettes(
             if key in conn_palette:
                 conn_palette[key] = border_rgb
         else:
-            conn_palette[key] = _to_rgb3(val)
+            conn_palette[key] = color_convert(val)
 
     return res_palette, conn_palette
 

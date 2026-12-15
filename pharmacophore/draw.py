@@ -15,7 +15,7 @@ from typing import Optional, Union, Any
 from PIL import Image
 from collections import defaultdict
 from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
-from pharmacophore._utils import color_convert, import_marimo, json_for_script
+from pharmacophore._utils import import_marimo, json_for_script, resolve_color_palette, rgb_to_hex
 from pharmacophore import Pharmacophore
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdFingerprintGenerator
@@ -66,12 +66,7 @@ class Draw:
             )
 
         # validate and merge custom colors without mutating caller dict
-        color_palette = dict(FEATURE_COLORS)
-        if color is not None:
-            if not isinstance(color, dict):
-                raise ValueError("color must be a dict mapping feature names to colors.")
-            for key, val in color.items():
-                color_palette[key] = color_convert(val)
+        color_palette = resolve_color_palette(FEATURE_COLORS, color)
 
         # work on a copy. Compute2DCoords replaces the conformer and the atomLabel props below are
         # permanent, so operating on the input would strip the caller's molecule of its 3D
@@ -397,12 +392,7 @@ class View:
                 "pharmacophore must be 'default', 'rdkit', a feature dict, or a list/tuple of features."
             )
 
-        resolved_colors: dict[Any, Any] = dict(INTERACTIVE_COLORS)
-        if color is not None:
-            if not isinstance(color, dict):
-                raise ValueError("color must be a dictionary mapping feature names to colors.")
-            for key, value in color.items():
-                resolved_colors[key] = color_convert(value)
+        resolved_colors = resolve_color_palette(INTERACTIVE_COLORS, color, normalize_base=False)
 
         return mols, pharma_list, resolved_colors
 
@@ -766,7 +756,7 @@ def _css_color(c):
     from color_convert.
     """
     if isinstance(c, (tuple, list)):
-        return "#%02x%02x%02x" % tuple(int(round(255 * v)) for v in c[:3])
+        return rgb_to_hex(c)
     return c
 
 

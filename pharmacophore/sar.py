@@ -18,6 +18,7 @@ from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from typing import Optional, Union
 
 from pharmacophore._utils import (
+    color_convert,
     import_marimo,
     is_hbond_acceptor_nitrogen,
     json_for_script,
@@ -307,7 +308,7 @@ class SAR:
         if highlight_color is None:
             highlight_colors = None
         else:
-            highlight = _color_to_rgb(highlight_color)
+            highlight = color_convert(highlight_color)
             # give color palette to each mol
             highlight_colors = [{atom_idx: highlight for atom_idx in atom_list} for atom_list in atom_difference]
 
@@ -1151,15 +1152,15 @@ def _render_cliff_wheel_from_sali(
     rdDepictor.Compute2DCoords(focus_mol)
 
     try:
-        gain_rgb = mcolors.to_rgb(gain_color)
+        gain_rgb = color_convert(gain_color)
     except ValueError as exc:
-        raise ValueError(f"Invalid gain_color={gain_color!r}: must be a valid Matplotlib color.") from exc
+        raise ValueError(f"Invalid gain_color={gain_color!r}: must be a valid color.") from exc
     try:
-        loss_rgb = mcolors.to_rgb(loss_color)
+        loss_rgb = color_convert(loss_color)
     except ValueError as exc:
-        raise ValueError(f"Invalid loss_color={loss_color!r}: must be a valid Matplotlib color.") from exc
+        raise ValueError(f"Invalid loss_color={loss_color!r}: must be a valid color.") from exc
 
-    center_rgb = mcolors.to_rgb("#F8FAFC")
+    center_rgb = color_convert("#F8FAFC")
     white_rgb = (1.0, 1.0, 1.0)
     cmap = mcolors.LinearSegmentedColormap.from_list(
         "cliff_div",
@@ -1544,14 +1545,6 @@ def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):
     if fp_type.lower() not in fingerprints:
         raise ValueError(f"Unknown fingerprint type: {fp_type}. Choose from {list(fingerprints)}")
     return fingerprints[fp_type.lower()]()
-
-
-def _color_to_rgb(color_input):
-    """Support function to convert Matplotlib colors to RGB for RDKit highlighting"""
-    try:
-        return mcolors.to_rgb(color_input)
-    except ValueError:
-        return f"Error: '{color_input}' is not a recognized color name or hex code."
 
 
 if __name__ == "__main__":

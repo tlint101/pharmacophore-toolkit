@@ -25,9 +25,9 @@ from pharmacophore.constants import (
     FIELD_HEX_COLORS,
 )
 from pharmacophore._utils import (
-    color_convert,
     import_marimo,
     json_for_script,
+    resolve_color_palette,
     resolve_pml_output_paths,
     rgb_to_hex,
     sanitize_pymol_name,
@@ -43,19 +43,10 @@ _MAX_GRID_VOXELS = 2_000_000
 
 
 def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[float, float, float]], dict[str, str]]:
-    rgb_map = dict(FIELD_COLORS)
+    rgb_map = resolve_color_palette(FIELD_COLORS, color)
     hex_map = dict(FIELD_HEX_COLORS)
-    if color is None:
-        return rgb_map, hex_map
-    if not isinstance(color, dict):
-        raise ValueError("color must be a dictionary mapping field layer names to colors.")
-    for key, val in color.items():
-        if isinstance(val, (tuple, list)) and len(val) in (3, 4):
-            rgb = (float(val[0]), float(val[1]), float(val[2]))
-        else:
-            rgb = tuple(float(c) for c in color_convert(val))
-        rgb_map[key] = rgb
-        hex_map[key] = rgb_to_hex(rgb, uppercase=True)
+    if color is not None:
+        hex_map.update({k: rgb_to_hex(rgb_map[k], uppercase=True) for k in color})
     return rgb_map, hex_map
 
 
