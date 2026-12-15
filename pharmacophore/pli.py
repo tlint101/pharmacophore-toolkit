@@ -5,7 +5,6 @@ PyMOL .pml generation, structure-based pharmacophores, and protein-ligand intera
 
 import io
 import itertools
-import json
 import math
 import os
 import re
@@ -56,7 +55,9 @@ from pharmacophore.constants import (
 from pharmacophore._utils import (
     color_convert,
     format_pymol_split_spheres_block,
+    import_marimo,
     is_hbond_acceptor_nitrogen,
+    json_for_script,
     resolve_pml_output_paths,
     rgb_to_hex as _rgb_to_hex,
     sanitize_pymol_name,
@@ -4678,10 +4679,7 @@ def _render_pli_marimo(
     prefix: str,
 ):
     """Render a self-contained 3Dmol.js Marimo iframe for one or more PLI complexes."""
-    try:
-        import marimo as mo
-    except Exception as exc:
-        return exc
+    mo = import_marimo()
 
     width, height = window
     sel_style = ' style="display:none"' if len(lig_payloads) <= 1 else ""
@@ -4709,10 +4707,11 @@ def _render_pli_marimo(
     </div>
     <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
     <script>
-    const PDB_DATA = {json.dumps(pdb_data)};
-    const LIGANDS = {json.dumps(lig_payloads)};
-    const PROTEIN_REPR = {json.dumps(protein_repr)};
-    const POCKET_REPR = {json.dumps(pocket_repr)};
+    const PDB_DATA = {json_for_script(pdb_data)};
+    const LIGANDS = {json_for_script(lig_payloads)};
+    const PROTEIN_REPR = {json_for_script(protein_repr)};
+    const POCKET_REPR = {json_for_script(pocket_repr)};
+    const PREFIX = {json_for_script(str(prefix))};
     const box = document.getElementById("viewer");
     const sel = document.getElementById("sel");
     LIGANDS.forEach((d, i) => sel.add(new Option(d.name || ("Molecule " + (i + 1)), i)));
@@ -4817,8 +4816,8 @@ def _render_pli_marimo(
       const a = document.createElement("a");
       a.href = uri;
       a.download = LIGANDS.length > 1
-        ? `{prefix}_mol_${{+sel.value + 1}}_interactions.png`
-        : `{prefix}_interactions.png`;
+        ? PREFIX + "_mol_" + (+sel.value + 1) + "_interactions.png"
+        : PREFIX + "_interactions.png";
       document.body.appendChild(a); a.click(); a.remove();
     }};
     </script>"""

@@ -6,7 +6,6 @@ binding-site cliff attribution, drag-and-drop PyMOL export, and interactive 3D v
 from __future__ import annotations
 
 import base64
-import json
 import math
 import os
 import re
@@ -27,6 +26,8 @@ from pharmacophore.constants import (
 )
 from pharmacophore._utils import (
     color_convert,
+    import_marimo,
+    json_for_script,
     resolve_pml_output_paths,
     rgb_to_hex,
     sanitize_pymol_name,
@@ -2193,12 +2194,13 @@ class Cliffs:
         </div>
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative;border:1px solid #e2e8f0"></div>
         <script>
-        const GRID = {json.dumps(grid_meta)};
-        const COLORS = {json.dumps(hex_map)};
-        const CONSENSUS = {json.dumps(consensus_packed)};
-        const MOLS = {json.dumps(mols_payload)};
-        const PROTEIN = {json.dumps(pdb_text)};
-        const POCKET_SELS = {json.dumps(pocket_sels)};
+        const GRID = {json_for_script(grid_meta)};
+        const COLORS = {json_for_script(hex_map)};
+        const CONSENSUS = {json_for_script(consensus_packed)};
+        const MOLS = {json_for_script(mols_payload)};
+        const PROTEIN = {json_for_script(pdb_text)};
+        const POCKET_SELS = {json_for_script(pocket_sels)};
+        const PREFIX = {json_for_script(str(safe_prefix))};
         const box = document.getElementById("viewer");
         const molSel = document.getElementById("molSel");
         const modeSel = document.getElementById("modeSel");
@@ -2290,7 +2292,7 @@ class Cliffs:
           viewer.render();
           const a = document.createElement("a");
           a.href = uri;
-          a.download = "{safe_prefix}_" + MOLS[+molSel.value].name.replace(/\\s+/g, "_") + ".png";
+          a.download = PREFIX + "_" + MOLS[+molSel.value].name.replace(/\\s+/g, "_") + ".png";
           document.body.appendChild(a); a.click(); a.remove();
         }}
 
@@ -2319,10 +2321,7 @@ class Cliffs:
         hex_map: dict[str, str],
         field_kwargs: dict,
     ):
-        try:
-            import marimo as mo
-        except Exception as e:
-            return e
+        mo = import_marimo()
         html = self._build_marimo_html(
             init_idx=init_idx,
             init_mode=init_mode,

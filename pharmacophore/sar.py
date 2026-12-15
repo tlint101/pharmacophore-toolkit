@@ -1,5 +1,4 @@
 import io
-import json
 import math
 import os
 import re
@@ -18,7 +17,12 @@ import matplotlib.pyplot as plt
 from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from typing import Optional, Union
 
-from pharmacophore._utils import is_hbond_acceptor_nitrogen, resolve_pml_output_paths
+from pharmacophore._utils import (
+    import_marimo,
+    is_hbond_acceptor_nitrogen,
+    json_for_script,
+    resolve_pml_output_paths,
+)
 
 _CONCENTRATION_UNITS = frozenset({"nM", "uM", "µM", "mM"})
 
@@ -672,10 +676,7 @@ class SAR:
         """
         Output Marimo interactive window.
         """
-        try:
-            import marimo as mo
-        except Exception as e:
-            return e
+        mo = import_marimo()
 
         # serialize molecule data
         data = []
@@ -720,8 +721,9 @@ class SAR:
         </div>
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
         <script>
-        const DATA = {json.dumps(data)};
-        const PROTEIN = {json.dumps(protein)};
+        const DATA = {json_for_script(data)};
+        const PROTEIN = {json_for_script(protein)};
+        const PREFIX = {json_for_script(str(prefix))};
         const box = document.getElementById("viewer");
         const sel = document.getElementById("sel");
         DATA.forEach((d, i) => sel.add(new Option(d.name, i)));
@@ -761,7 +763,7 @@ class SAR:
           viewer.render();
           const a = document.createElement("a");
           a.href = uri;
-          a.download = "{prefix}_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
+          a.download = PREFIX + "_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
           document.body.appendChild(a); a.click(); a.remove();
         }}
 

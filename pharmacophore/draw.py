@@ -6,7 +6,6 @@ import os
 import io
 import math
 import py3Dmol
-import json
 import warnings
 import statistics
 import matplotlib.image as img
@@ -16,7 +15,7 @@ from typing import Optional, Union, Any
 from PIL import Image
 from collections import defaultdict
 from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
-from pharmacophore._utils import color_convert
+from pharmacophore._utils import color_convert, import_marimo, json_for_script
 from pharmacophore import Pharmacophore
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdFingerprintGenerator
@@ -537,10 +536,7 @@ class View:
         """
         Output Marimo interactive window.
         """
-        try:
-            import marimo as mo
-        except Exception as e:
-            return e
+        mo = import_marimo()
 
         mols, pharma_list, resolved_colors = self._normalize_view_inputs(mol, pharmacophore, color)
 
@@ -590,8 +586,9 @@ class View:
         </div>
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
         <script>
-        const DATA = {json.dumps(data)};
-        const LABELS = {json.dumps(bool(labels))};
+        const DATA = {json_for_script(data)};
+        const LABELS = {json_for_script(bool(labels))};
+        const PREFIX = {json_for_script(str(prefix))};
         const box = document.getElementById("viewer");
         const sel = document.getElementById("sel");
         DATA.forEach((d, i) => sel.add(new Option(d.name, i)));
@@ -659,7 +656,7 @@ class View:
           viewer.render();
           const a = document.createElement("a");
           a.href = uri;
-          a.download = "{prefix}_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
+          a.download = PREFIX + "_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
           document.body.appendChild(a); a.click(); a.remove();
         }}
 

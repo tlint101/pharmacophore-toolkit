@@ -2,6 +2,7 @@
 Shared internal utilities for color conversion, PyMOL script generation, and atom-role checks.
 """
 
+import json
 import os
 import re
 from typing import Optional, Union
@@ -38,6 +39,22 @@ def rgb_to_hex(rgb: tuple[float, float, float], uppercase: bool = False) -> str:
     return fmt.format(
         *(max(0, min(255, int(round(255.0 * float(c))))) for c in rgb[:3])
     )
+
+
+def import_marimo():
+    """Import and return ``marimo``, raising ``ModuleNotFoundError`` with an install hint if unavailable."""
+    try:
+        import marimo as mo
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            'marimo is required for type="marimo". Install it with: pip install "pharmacophore-toolkit[marimo]"'
+        ) from exc
+    return mo
+
+
+def json_for_script(obj) -> str:
+    """Serialize ``obj`` to JSON safe for embedding inside an HTML ``<script>`` block."""
+    return json.dumps(obj).replace("</", r"<\/").replace("<!--", r"<\!--")
 
 
 def sanitize_pymol_name(name: Optional[str], fallback: str = "Mol") -> str:
