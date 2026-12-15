@@ -81,6 +81,48 @@ _DETAILED_COLUMNS = _SUMMARY_COLUMNS + [
     "protein_coords",
 ]
 
+_DETECT_DEFAULTS: dict[str, Union[bool, float]] = {
+    "include_hbonds": True,
+    "include_hydrophobic": True,
+    "include_aromatic": True,
+    "include_ionic": True,
+    "include_clashes": False,
+    "detailed": False,
+    "hbond_dist": 3.5,
+    "hbond_angle": 120.0,
+    "hydrophobic_dist": 4.0,
+    "ionic_dist": 5.0,
+    "pi_stacking_dist": 5.5,
+    "pi_face_dist": 4.4,
+    "pi_face_angle": 30.0,
+    "pi_edge_angle": 60.0,
+    "cation_pi_dist": 6.0,
+    "clash_dist": 2.2,
+}
+_DETECT_BOOL_KEYS = frozenset(
+    {
+        "include_hbonds",
+        "include_hydrophobic",
+        "include_aromatic",
+        "include_ionic",
+        "include_clashes",
+        "detailed",
+    }
+)
+
+
+def _detect_cache_key_for(**detect_kwargs) -> tuple:
+    """Build a normalized cache key for ``PLI._detect()`` options, rejecting unknown kwargs."""
+    unknown = [k for k in detect_kwargs if k not in _DETECT_DEFAULTS]
+    if unknown:
+        raise TypeError(f"_detect() got an unexpected keyword argument {unknown[0]!r}")
+    return tuple(
+        bool(detect_kwargs.get(k, default))
+        if k in _DETECT_BOOL_KEYS
+        else float(detect_kwargs.get(k, default))
+        for k, default in _DETECT_DEFAULTS.items()
+    )
+
 #: Default Matplotlib ``(width, height)`` figure size in inches shared by ``PLI.draw()`` styles.
 DEFAULT_PLI_FIGSIZE = (7.5, 6.0)
 _PLI_MAX_RENDER_SCALE = 4.0
@@ -190,6 +232,7 @@ class PLI:
             self._active_idx = idx
             self._interaction_records = []
             self.interactions_df = None
+            self._detect_cache_key: Optional[tuple] = None
             self.features_list = None
         return idx
 
@@ -458,7 +501,32 @@ class PLI:
         columns = _DETAILED_COLUMNS if detailed else _SUMMARY_COLUMNS
         df = pd.DataFrame(rows, columns=columns)
         self.interactions_df = df
+        self._detect_cache_key = _detect_cache_key_for(
+            include_hbonds=include_hbonds,
+            include_hydrophobic=include_hydrophobic,
+            include_aromatic=include_aromatic,
+            include_ionic=include_ionic,
+            include_clashes=include_clashes,
+            detailed=detailed,
+            hbond_dist=hbond_dist,
+            hbond_angle=hbond_angle,
+            hydrophobic_dist=hydrophobic_dist,
+            ionic_dist=ionic_dist,
+            pi_stacking_dist=pi_stacking_dist,
+            pi_face_dist=pi_face_dist,
+            pi_face_angle=pi_face_angle,
+            pi_edge_angle=pi_edge_angle,
+            cation_pi_dist=cation_pi_dist,
+            clash_dist=clash_dist,
+        )
         return df
+
+    def _ensure_detected(self, **detect_kwargs) -> pd.DataFrame:
+        """Run ``_detect(**detect_kwargs)`` only when no matching detection result is cached."""
+        key = _detect_cache_key_for(**detect_kwargs)
+        if self.interactions_df is None or self._detect_cache_key != key:
+            return self._detect(**detect_kwargs)
+        return self.interactions_df
 
     def to_df(
         self,
@@ -874,18 +942,8 @@ class PLI:
         fig.tight_layout()
         return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi, show=show)
 
-    def _to_pharmacophore(self, **detect_kwargs) -> list:
-        """
-        Internal helper to convert detected 3D protein–ligand interactions into pharmacophore-toolkit's
-        standard feature list.
-        :param detect_kwargs: dict
-            Optional keyword arguments forwarded to PLI._detect() (forces recomputation when supplied).
-        :return: list
-            List of [family: str, atom_indices: tuple, x: float, y: float, z: float] entries.
-        """
-        if detect_kwargs or self.interactions_df is None:
-            self._detect(**detect_kwargs)
-
+    def _records_to_pharmacophore(self) -> list:
+        """Convert currently cached ``self._interaction_records`` into a pharmacophore feature list."""
         lig_feats = self._classify_ligand_features()
         pos_atoms = set(lig_feats["pos_atoms"])
 
@@ -946,6 +1004,21 @@ class PLI:
         self.features_list = features_list
         return features_list
 
+    def _to_pharmacophore(self, **detect_kwargs) -> list:
+        """
+        Internal helper to convert detected 3D protein–ligand interactions into pharmacophore-toolkit's
+        standard feature list.
+
+        :param detect_kwargs: dict
+            Optional keyword arguments forwarded to ``PLI._detect()`` (recomputes when options differ
+            from the cached detection state).
+
+        :return: list
+            List of ``[family: str, atom_indices: tuple, x: float, y: float, z: float]`` entries.
+        """
+        self._ensure_detected(**detect_kwargs)
+        return self._records_to_pharmacophore()
+
     def output_pli(
         self,
         savepath: Union[str, os.PathLike],
@@ -997,7 +1070,8 @@ class PLI:
             Optional dictionary mapping interaction types (e.g., 'HBond', 'Pi_Stacking') to color names,
             hex strings, or RGB tuples.
         :param detect_kwargs: dict
-            Optional keyword arguments forwarded to PLI._detect() (forces recomputation when supplied).
+            Optional keyword arguments forwarded to PLI._detect() (recomputes when options differ from the
+            cached detection state).
         :return: Union[str, list[str]]
             Written ``.pml`` file path when exporting one ligand, or list of written paths when exporting multiple.
         """
@@ -1033,8 +1107,7 @@ class PLI:
         try:
             for lig_idx, out_path, mol_prefix in zip(indices, out_paths, safe_names):
                 self._select_ligand(lig_idx)
-                if detect_kwargs or self.interactions_df is None:
-                    self._detect(**detect_kwargs)
+                self._ensure_detected(**detect_kwargs)
                 _write_single_pli_pml(
                     pli=self,
                     savepath_str=out_path,
@@ -1103,7 +1176,8 @@ class PLI:
         :param prefix: str
             Filename prefix for Marimo PNG snapshot exports. Defaults to 'pli'.
         :param detect_kwargs: dict
-            Optional keyword arguments forwarded to PLI._detect() (forces recomputation when supplied).
+            Optional keyword arguments forwarded to PLI._detect() (recomputes when options differ from the
+            cached detection state).
         :return:
             Interactive py3Dmol viewer (when 1 ligand is loaded), None after displaying an ipywidgets dropdown in
             Jupyter (when multiple ligands are loaded), or Marimo iframe widget.
@@ -1135,8 +1209,7 @@ class PLI:
 
         def _build_payload(idx: int, include_pdb: bool = True) -> dict:
             self._select_ligand(idx)
-            if detect_kwargs or self.interactions_df is None:
-                self._detect(**detect_kwargs)
+            self._ensure_detected(**detect_kwargs)
             return _prepare_view_payload(
                 pli=self,
                 pocket_repr=pocket_norm,
@@ -1344,7 +1417,8 @@ class PLI:
         :param savefig: Optional[str]
             Optional output file path (.png, .svg, or any Matplotlib-supported vector/raster format).
         :param detect_kwargs: dict
-            Optional keyword arguments forwarded to PLI._detect() (forces re-detection when supplied). By
+            Optional keyword arguments forwarded to PLI._detect() (recomputes when options differ from the
+            cached detection state). By
             default, draw() shows H-bonds, hydrophobic contacts, and aromatic (pi-pi / cation-pi) interactions
             with include_ionic=False; pass include_ionic=True to display ionic/salt bridges.
         :return: Optional[matplotlib.figure.Figure]
@@ -1388,11 +1462,9 @@ class PLI:
             plot_figsize = DEFAULT_PLI_FIGSIZE
 
         self._select_ligand(mol)
-        draw_include_ionic = bool(detect_kwargs.get("include_ionic", False))
-        if detect_kwargs:
-            self._detect(**{"include_ionic": False, **detect_kwargs})
-        elif self.interactions_df is None:
-            self._detect(include_ionic=False)
+        draw_detect_kwargs = {"include_ionic": False, **detect_kwargs}
+        draw_include_ionic = bool(draw_detect_kwargs["include_ionic"])
+        self._ensure_detected(**draw_detect_kwargs)
 
         draw_records = [
             r
@@ -4112,7 +4184,7 @@ def _write_single_pli_pml(
             group_members.append(obj_name)
 
         if include_pharmacophore:
-            feats = pli._to_pharmacophore()
+            feats = pli._records_to_pharmacophore()
             coord_groups: dict[tuple[float, float, float], list[int]] = {}
             for idx, (_, _, x, y, z) in enumerate(feats):
                 key = (round(float(x), 3), round(float(y), 3), round(float(z), 3))
@@ -4272,7 +4344,7 @@ def _prepare_view_payload(
     if include_pharmacophore:
         from pharmacophore.draw import _build_view_feature_specs
 
-        feats = pli._to_pharmacophore()
+        feats = pli._records_to_pharmacophore()
         pharm_feats = _build_view_feature_specs(feats, INTERACTIVE_COLORS)
 
     payload = {
