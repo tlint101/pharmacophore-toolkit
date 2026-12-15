@@ -3308,15 +3308,17 @@ class PLI:
                 prot_rings = self._extract_protein_aromatic_rings(res)
                 for _, p_cent, p_norm in prot_rings:
                     for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
-                        dist = float(np.linalg.norm(p_cent - l_cent))
-                        if dist > pi_stacking_dist:
-                            continue
-                        theta = float(
-                            np.degrees(np.arccos(np.clip(abs(float(np.dot(p_norm, l_norm))), 0.0, 1.0)))
+                        is_f2f, is_e2f, dist, theta = _eval_pi_stacking_geometry(
+                            p_cent,
+                            p_norm,
+                            l_cent,
+                            l_norm,
+                            pi_stacking_dist,
+                            pi_face_dist,
+                            pi_face_angle,
+                            pi_edge_angle,
                         )
-                        is_parallel = dist <= pi_face_dist and theta <= pi_face_angle
-                        is_t_shaped = dist <= pi_stacking_dist and pi_edge_angle <= theta <= 90.0
-                        if is_parallel or is_t_shaped:
+                        if is_f2f or is_e2f:
                             key = (res_key, l_ring)
                             if key not in best_pi or dist < best_pi[key]["distance"]:
                                 best_pi[key] = _make_row(
@@ -3631,14 +3633,16 @@ class PLI:
                 for p_ring, p_cent, p_norm in self._extract_protein_aromatic_rings(res):
                     if active_set & {"PiStacking", "FaceToFace", "EdgeToFace"}:
                         for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
-                            dist = float(np.linalg.norm(p_cent - l_cent))
-                            if dist > cutoffs["pi_stacking_dist"]:
-                                continue
-                            theta = float(
-                                np.degrees(np.arccos(np.clip(abs(float(np.dot(p_norm, l_norm))), 0.0, 1.0)))
+                            is_f2f, is_e2f, _, _ = _eval_pi_stacking_geometry(
+                                p_cent,
+                                p_norm,
+                                l_cent,
+                                l_norm,
+                                cutoffs["pi_stacking_dist"],
+                                cutoffs["pi_face_dist"],
+                                cutoffs["pi_face_angle"],
+                                cutoffs["pi_edge_angle"],
                             )
-                            is_f2f = dist <= cutoffs["pi_face_dist"] and theta <= cutoffs["pi_face_angle"]
-                            is_e2f = cutoffs["pi_edge_angle"] <= theta <= 90.0
                             if is_f2f or is_e2f:
                                 if "PiStacking" in active_set:
                                     _record("PiStacking", res_key, l_ring, p_ring)
@@ -3928,6 +3932,39 @@ def _eval_hbond_geometry(
     mean_ang = float(np.mean(angles))
     donor_ok = mean_ang >= min_heavy_angle and min(angles) >= min(75.0, min_heavy_angle)
     return (donor_ok and acc_ok), mean_ang
+
+
+def _eval_pi_stacking_geometry(
+    p_cent: np.ndarray,
+    p_norm: np.ndarray,
+    l_cent: np.ndarray,
+    l_norm: np.ndarray,
+    pi_stacking_dist: float,
+    pi_face_dist: float,
+    pi_face_angle: float,
+    pi_edge_angle: float,
+    max_offset: float = 2.0,
+) -> tuple[bool, bool, float, float]:
+    """
+    Evaluate aromatic pi-pi stacking geometry (centroid distance, inter-plane angle, and lateral slippage).
+
+    Returns ``(is_f2f, is_e2f, dist, theta)``.
+    """
+    vec = l_cent - p_cent
+    dist = float(np.linalg.norm(vec))
+    if dist > max(pi_stacking_dist, pi_face_dist):
+        return False, False, dist, 0.0
+    theta = float(
+        np.degrees(np.arccos(np.clip(abs(float(np.dot(p_norm, l_norm))), 0.0, 1.0)))
+    )
+    proj_p = abs(float(np.dot(vec, p_norm)))
+    offset_p = math.sqrt(max(0.0, dist * dist - proj_p * proj_p))
+    proj_l = abs(float(np.dot(vec, l_norm)))
+    offset_l = math.sqrt(max(0.0, dist * dist - proj_l * proj_l))
+    min_offset = min(offset_p, offset_l)
+    is_f2f = dist <= pi_face_dist and theta <= pi_face_angle and min_offset <= max_offset
+    is_e2f = dist <= pi_stacking_dist and pi_edge_angle <= theta <= 90.0 and min_offset <= max_offset
+    return is_f2f, is_e2f, dist, theta
 
 
 def _cation_pi_angle(cation_pos: np.ndarray, ring_cent: np.ndarray, ring_norm: np.ndarray) -> float:
