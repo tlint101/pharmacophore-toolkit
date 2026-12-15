@@ -4,6 +4,7 @@ PyMOL .pml generation, structure-based pharmacophores, and protein-ligand intera
 """
 
 import io
+import itertools
 import json
 import math
 import os
@@ -4855,26 +4856,55 @@ def _load_protein(protein_pdb: str, add_hs: bool = False) -> Chem.Mol:
 
 def _repair_pymol_aromatic_mol(mol: Chem.Mol) -> Optional[Chem.Mol]:
     """Repair unsanitized PyMOL-exported aromatic 5-membered ring NH bonds so RDKit can sanitize."""
-    repaired = Chem.Mol(mol)
     try:
-        repaired.UpdatePropertyCache(strict=False)
-        Chem.GetSymmSSSR(repaired)
-        for ring in repaired.GetRingInfo().AtomRings():
-            if len(ring) != 5:
+        base = Chem.Mol(mol)
+        base.UpdatePropertyCache(strict=False)
+        Chem.GetSymmSSSR(base)
+        ring_info = base.GetRingInfo()
+        ring_candidates: list[list[int]] = []
+        for atom_ring, bond_ring in zip(ring_info.AtomRings(), ring_info.BondRings()):
+            if len(atom_ring) != 5:
                 continue
-            for idx in ring:
-                atom = repaired.GetAtomWithIdx(idx)
-                if (
-                    atom.GetAtomicNum() == 7
-                    and atom.GetDegree() == 2
-                    and atom.GetTotalNumHs(includeNeighbors=True) == 0
-                    and all(b.GetBondType() == Chem.BondType.AROMATIC for b in atom.GetBonds())
-                ):
-                    atom.SetNumExplicitHs(1)
-        Chem.SanitizeMol(repaired)
-        return repaired
+            if not all(
+                base.GetBondWithIdx(b_idx).GetBondType() == Chem.BondType.AROMATIC
+                for b_idx in bond_ring
+            ):
+                continue
+            has_donor = False
+            candidates: list[int] = []
+            for idx in atom_ring:
+                atom = base.GetAtomWithIdx(idx)
+                anum = atom.GetAtomicNum()
+                if anum in (8, 16, 34):
+                    has_donor = True
+                    break
+                if anum == 7:
+                    if atom.GetDegree() >= 3 or atom.GetTotalNumHs(includeNeighbors=True) > 0:
+                        has_donor = True
+                        break
+                    if atom.GetDegree() == 2 and atom.GetFormalCharge() == 0:
+                        candidates.append(idx)
+            if not has_donor and candidates:
+                ring_candidates.append(candidates)
     except Exception:
         return None
+
+    combos = (
+        itertools.islice(itertools.product(*ring_candidates), 64)
+        if ring_candidates
+        else [()]
+    )
+    for choice in combos:
+        cand = Chem.Mol(base)
+        for idx in set(choice):
+            cand.GetAtomWithIdx(idx).SetNumExplicitHs(1)
+        try:
+            with rdBase.BlockLogs():
+                Chem.SanitizeMol(cand)
+            return cand
+        except Exception:
+            continue
+    return None
 
 
 def _prepare_ligand_mol(
