@@ -4184,8 +4184,10 @@ def _render_rdkit_cairo(
     opts.padding = float(padding)
     opts.bondLineWidth = float(bond_line_width) * eff_s
     if eff_s > 1.0 + 1e-6:
-        opts.maxFontSize = -1
-        opts.minFontSize = max(6, int(round(6 * eff_s)))
+        base_max = opts.maxFontSize if opts.maxFontSize > 0 else 40
+        base_min = opts.minFontSize if opts.minFontSize > 0 else 6
+        opts.maxFontSize = int(round(base_max * eff_s))
+        opts.minFontSize = max(6, int(round(base_min * eff_s)))
     if transparent_bg:
         opts.setBackgroundColour((1.0, 1.0, 1.0, 0.0))
     if black_and_white:
