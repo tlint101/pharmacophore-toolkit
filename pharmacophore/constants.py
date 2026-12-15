@@ -223,6 +223,7 @@ PLI_COLORS = _rgb_palette({
     "Pi_Stacking": "goldenrod",
     "Cation_Pi": "goldenrod",
     "Ionic": "mediumorchid",
+    "Metal": "slategray",
     "Clash": "crimson",
 })
 
@@ -249,6 +250,7 @@ PLI_CIRCLE_COLORS = _rgb_palette({
     "Pi_Stacking": "#DAA520",     # goldenrod
     "Cation_Pi": "#B45309",       # dark amber
     "Ionic": "#9333EA",           # deep orchid
+    "Metal": "slategray",         # metal coordination
     "Clash": "#DC143C",           # crimson
 })
 

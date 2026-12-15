@@ -86,6 +86,7 @@ _DETECT_DEFAULTS: dict[str, Union[bool, float]] = {
     "include_hydrophobic": True,
     "include_aromatic": True,
     "include_ionic": True,
+    "include_metal": True,
     "include_clashes": False,
     "detailed": False,
     "hbond_dist": 3.5,
@@ -97,6 +98,7 @@ _DETECT_DEFAULTS: dict[str, Union[bool, float]] = {
     "pi_face_angle": 30.0,
     "pi_edge_angle": 60.0,
     "cation_pi_dist": 6.0,
+    "metal_dist": 2.8,
     "clash_dist": 2.2,
 }
 _DETECT_BOOL_KEYS = frozenset(
@@ -105,6 +107,7 @@ _DETECT_BOOL_KEYS = frozenset(
         "include_hydrophobic",
         "include_aromatic",
         "include_ionic",
+        "include_metal",
         "include_clashes",
         "detailed",
     }
@@ -404,6 +407,7 @@ class PLI:
         include_hydrophobic: bool = True,
         include_aromatic: bool = True,
         include_ionic: bool = True,
+        include_metal: bool = True,
         include_clashes: bool = False,
         detailed: bool = False,
         hbond_dist: float = 3.5,
@@ -415,10 +419,12 @@ class PLI:
         pi_face_angle: float = 30.0,
         pi_edge_angle: float = 60.0,
         cation_pi_dist: float = 6.0,
+        metal_dist: float = 2.8,
         clash_dist: float = 2.2,
     ) -> pd.DataFrame:
         """
         Detect 3D protein–ligand interactions within the extracted binding pocket.
+
         :param include_hbonds: bool
             Detect hydrogen bonds (HBond_Donor / HBond_Acceptor from the ligand's perspective).
         :param include_hydrophobic: bool
@@ -428,8 +434,10 @@ class PLI:
             Detect aromatic pi-pi stacking and cation-pi interactions.
         :param include_ionic: bool
             Detect electrostatic salt bridges / ionic interactions.
+        :param include_metal: bool
+            Detect metal coordination interactions within ``metal_dist`` Å. Defaults to ``True``.
         :param include_clashes: bool
-            Detect non-H-bonding heavy-atom steric clashes below clash_dist Å.
+            Detect non-H-bonding, non-metal-coordinating heavy-atom steric clashes below ``clash_dist`` Å.
         :param detailed: bool
             If True, also include angle, ligand_coords, and protein_coords.
         :param hbond_dist: float
@@ -450,14 +458,19 @@ class PLI:
             Minimum inter-plane angle (degrees) for edge-to-face pi-pi stacking. Defaults to 60.0.
         :param cation_pi_dist: float
             Maximum distance (Å) between a cation and an aromatic ring centroid for cation-pi contacts.
+        :param metal_dist: float
+            Maximum distance (Å) between a metal ion and a coordinating N/O/S/anionic atom. Defaults to 2.8.
         :param clash_dist: float
-            Distance threshold (Å) below which non-H-bonding heavy-atom contacts count as steric clashes.
+            Distance threshold (Å) below which non-H-bonding, non-metal-coordinating heavy-atom contacts count as
+            steric clashes.
+
         :return: pd.DataFrame
             Detected interactions sorted by chain, residue number, and interaction type.
         """
         lig_feats = self._classify_ligand_features()
         rows: list[dict] = []
         hbond_pairs: set[tuple[tuple, int, int]] = set()
+        metal_pairs: set[tuple[tuple, int, int]] = set()
         specific_contact_residues: set[tuple] = set()
 
         if include_hbonds:
@@ -469,6 +482,12 @@ class PLI:
             ionic_rows = self._detect_ionic(lig_feats, ionic_dist)
             rows.extend(ionic_rows)
             specific_contact_residues.update(r["_res_key"] for r in ionic_rows)
+
+        if include_metal or include_clashes:
+            metal_rows, metal_pairs = self._detect_metal(lig_feats, metal_dist)
+            if include_metal:
+                rows.extend(metal_rows)
+                specific_contact_residues.update(r["_res_key"] for r in metal_rows)
 
         if include_aromatic:
             arom_rows = self._detect_aromatic(
@@ -489,7 +508,7 @@ class PLI:
             rows.extend(hydro_rows)
 
         if include_clashes:
-            clash_rows = self._detect_clashes(clash_dist, hbond_pairs)
+            clash_rows = self._detect_clashes(clash_dist, hbond_pairs, metal_pairs)
             rows.extend(clash_rows)
 
         for row in rows:
@@ -506,6 +525,7 @@ class PLI:
             include_hydrophobic=include_hydrophobic,
             include_aromatic=include_aromatic,
             include_ionic=include_ionic,
+            include_metal=include_metal,
             include_clashes=include_clashes,
             detailed=detailed,
             hbond_dist=hbond_dist,
@@ -517,6 +537,7 @@ class PLI:
             pi_face_angle=pi_face_angle,
             pi_edge_angle=pi_edge_angle,
             cation_pi_dist=cation_pi_dist,
+            metal_dist=metal_dist,
             clash_dist=clash_dist,
         )
         return df
@@ -971,6 +992,11 @@ class PLI:
                 family = "Aromatic" if len(atom_indices) > 1 else "PosIonizable"
             elif itype == "Ionic":
                 family = "PosIonizable" if atom_indices[0] in pos_atoms else "NegIonizable"
+            elif itype == "Metal":
+                if rec["residue_name"].strip().upper() in METAL_RESIDUES:
+                    family = "ZnBinder"
+                else:
+                    continue
             else:
                 continue
 
@@ -1568,6 +1594,9 @@ class PLI:
             if itype in ("HBond_Donor", "HBond_Acceptor"):
                 start, end = (s0, s1) if itype == "HBond_Donor" else (s1, s0)
                 _draw_dashed_arrow(ax, start, end, line_color, bond_px)
+            elif itype == "Metal":
+                start, end = (s0, s1) if conn.get("prot_is_metal", True) else (s1, s0)
+                _draw_dashed_arrow(ax, start, end, line_color, bond_px)
             else:
                 ax.add_line(
                     Line2D(
@@ -1743,6 +1772,8 @@ class PLI:
             if itype in ("HBond_Donor", "HBond_Acceptor"):
                 style_tag = "solid_arrow" if is_bb else "dashed_arrow"
                 leg_key = (f"{color_key}_{'BB' if is_bb else 'SC'}", style_tag)
+            elif itype == "Metal":
+                leg_key = ("Metal", "dashed_arrow")
             elif itype == "Ionic":
                 leg_key = ("Ionic", "dotted")
             elif itype in ("Pi_Stacking", "Cation_Pi"):
@@ -2059,6 +2090,9 @@ class PLI:
                         _draw_solid_arrow(ax, start, end, line_color, bond_px)
                     else:
                         _draw_dashed_arrow(ax, start, end, line_color, bond_px)
+                elif itype == "Metal":
+                    start, end = (s0, s1) if conn.get("prot_is_metal", True) else (s1, s0)
+                    _draw_dashed_arrow(ax, start, end, line_color, bond_px)
                 elif itype == "Ionic":
                     ax.add_line(
                         Line2D(
@@ -2467,6 +2501,7 @@ class PLI:
                         "lig_point": l_xy,
                         "lig_is_ring": lig_is_ring,
                         "lig_pad_px": lig_pad_px,
+                        "prot_is_metal": rec["residue_name"].strip().upper() in METAL_RESIDUES,
                         "distance": rec["distance"],
                     }
                 )
@@ -2916,6 +2951,7 @@ class PLI:
                         "prot_is_ring": prot_is_ring,
                         "lig_pad_px": lig_pad_px,
                         "prot_pad_px": prot_pad_px,
+                        "prot_is_metal": rec["residue_name"].strip().upper() in METAL_RESIDUES,
                         "distance": rec["distance"],
                     }
                 )
@@ -3179,6 +3215,67 @@ class PLI:
 
         return list(best.values())
 
+    def _detect_metal(
+        self,
+        lig_feats: dict,
+        metal_dist: float,
+    ) -> tuple[list[dict], set[tuple[tuple, int, int]]]:
+        """
+        Detect metal coordination bonds between protein metal ions and ligand coordinating atoms
+        (or ligand metal atoms and protein N/O/S donors/acceptors) within ``metal_dist`` Å.
+        """
+        prot_conf = self.protein.GetConformer()
+        lig_conf = self.ligand_no_h.GetConformer()
+        best: dict[tuple[tuple, int], dict] = {}
+        metal_pairs: set[tuple[tuple, int, int]] = set()
+
+        if lig_feats["metal_acceptors"]:
+            for res in self.pocket_residues:
+                if not res["is_metal"]:
+                    continue
+                res_key = _residue_key(res)
+                for p_idx in res["heavy_atom_indices"]:
+                    p_atom = self.protein.GetAtomWithIdx(p_idx)
+                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
+                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in lig_feats["metal_acceptors"]:
+                        l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
+                        dist = float(np.linalg.norm(p_pos - l_pos))
+                        if dist <= metal_dist:
+                            metal_pairs.add((res_key, p_idx, l_idx))
+                            key = (res_key, l_idx)
+                            if key not in best or dist < best[key]["distance"]:
+                                best[key] = _make_row(
+                                    res, res_key, False, "Metal", (l_idx,),
+                                    atom_name, dist, None, l_pos, p_pos,
+                                )
+
+        if lig_feats["metal_atoms"]:
+            for res in self.pocket_residues:
+                if res["is_metal"] or res["is_water"]:
+                    continue
+                res_key = _residue_key(res)
+                for p_idx in res["heavy_atom_indices"]:
+                    p_atom = self.protein.GetAtomWithIdx(p_idx)
+                    if p_atom.GetAtomicNum() not in (7, 8, 16) or p_atom.GetFormalCharge() > 0:
+                        continue
+                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
+                    is_bb = atom_name in BACKBONE_ATOMS
+                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in lig_feats["metal_atoms"]:
+                        l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
+                        dist = float(np.linalg.norm(p_pos - l_pos))
+                        if dist <= metal_dist:
+                            metal_pairs.add((res_key, p_idx, l_idx))
+                            key = (res_key, l_idx)
+                            if key not in best or dist < best[key]["distance"]:
+                                best[key] = _make_row(
+                                    res, res_key, is_bb, "Metal", (l_idx,),
+                                    atom_name, dist, None, l_pos, p_pos,
+                                )
+
+        return list(best.values()), metal_pairs
+
     def _detect_aromatic(
         self,
         lig_feats: dict,
@@ -3350,13 +3447,15 @@ class PLI:
         self,
         clash_dist: float,
         hbond_pairs: set[tuple[tuple, int, int]],
+        metal_pairs: Optional[set[tuple[tuple, int, int]]] = None,
     ) -> list[dict]:
         """
-        Detect non-H-bonding heavy-atom steric clashes below clash_dist Å.
+        Detect non-H-bonding, non-metal-coordinating heavy-atom steric clashes below clash_dist Å.
         """
         prot_conf = self.protein.GetConformer()
         lig_positions = self.ligand_no_h.GetConformer().GetPositions()
         best: dict[tuple[tuple, int], dict] = {}
+        excluded_metal = metal_pairs or set()
 
         for res in self.pocket_residues:
             if res["is_water"]:
@@ -3369,7 +3468,8 @@ class PLI:
                 p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
 
                 for l_idx in range(len(lig_positions)):
-                    if (res_key, p_idx, l_idx) in hbond_pairs:
+                    pair = (res_key, p_idx, l_idx)
+                    if pair in hbond_pairs or pair in excluded_metal:
                         continue
                     dist = float(np.linalg.norm(p_pos - lig_positions[l_idx]))
                     if dist < clash_dist:
@@ -3587,7 +3687,8 @@ class PLI:
                             if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["ionic_dist"]:
                                 _record("Cationic", res_key, l_idx, p_idx)
 
-        if "MetalAcceptor" in active_set and lig_feats["metal_acceptors"]:
+        metal_pairs: set[tuple[tuple, int, int]] = set()
+        if ("MetalAcceptor" in active_set or "Clash" in active_set) and lig_feats["metal_acceptors"]:
             for res in pocket_residues:
                 if not res["is_metal"]:
                     continue
@@ -3596,9 +3697,11 @@ class PLI:
                     p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
                     for l_idx in lig_feats["metal_acceptors"]:
                         if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["metal_dist"]:
-                            _record("MetalAcceptor", res_key, l_idx, p_idx)
+                            metal_pairs.add((res_key, p_idx, l_idx))
+                            if "MetalAcceptor" in active_set:
+                                _record("MetalAcceptor", res_key, l_idx, p_idx)
 
-        if "MetalDonor" in active_set and lig_feats["metal_atoms"]:
+        if ("MetalDonor" in active_set or "Clash" in active_set) and lig_feats["metal_atoms"]:
             for res in pocket_residues:
                 if res["is_metal"] or res["is_water"]:
                     continue
@@ -3609,7 +3712,9 @@ class PLI:
                         p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
                         for l_idx in lig_feats["metal_atoms"]:
                             if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["metal_dist"]:
-                                _record("MetalDonor", res_key, l_idx, p_idx)
+                                metal_pairs.add((res_key, p_idx, l_idx))
+                                if "MetalDonor" in active_set:
+                                    _record("MetalDonor", res_key, l_idx, p_idx)
 
         if "Hydrophobic" in active_set and lig_feats["hydrophobes"]:
             lig_hyd_indices = sorted(lig_feats["hydrophobes"])
@@ -3653,7 +3758,8 @@ class PLI:
                     p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
                     dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
                     for l_idx in np.where(dists < clash_cutoff)[0]:
-                        if (res_key, p_idx, int(l_idx)) not in hbond_pairs:
+                        pair = (res_key, p_idx, int(l_idx))
+                        if pair not in hbond_pairs and pair not in metal_pairs:
                             _record("Clash", res_key, int(l_idx), p_idx)
 
         if not count:
@@ -4106,6 +4212,7 @@ def _write_single_pli_pml(
         "Pi_Stacking": "pistack",
         "Cation_Pi": "catpi",
         "Ionic": "ionic",
+        "Metal": "metal",
         "Clash": "clash",
     }
 
@@ -4300,7 +4407,7 @@ def _prepare_view_payload(
                 "z": anchor[2],
             })
 
-    dash_types = {"HBond_Donor", "HBond_Acceptor", "Pi_Stacking", "Cation_Pi", "Ionic", "Clash"}
+    dash_types = {"HBond_Donor", "HBond_Acceptor", "Pi_Stacking", "Cation_Pi", "Ionic", "Metal", "Clash"}
     cylinders: list[dict] = []
     ring_spheres: list[dict] = []
     distance_labels: list[dict] = []
@@ -5799,6 +5906,7 @@ def _draw_pli_legend(ax, present_types: set[str], palette: dict) -> None:
         ("HBond_Donor", "H-Bond (Lig Donor)"),
         ("HBond_Acceptor", "H-Bond (Lig Acceptor)"),
         ("Ionic", "Ionic / Salt Bridge"),
+        ("Metal", "Metal Coordination"),
         ("Pi_Stacking", "π–π Stacking"),
         ("Cation_Pi", "Cation–π"),
         ("Hydrophobic", "Hydrophobic"),
@@ -5811,7 +5919,7 @@ def _draw_pli_legend(ax, present_types: set[str], palette: dict) -> None:
         col = palette.get(key, (0.2, 0.2, 0.2))
         if key == "Hydrophobic":
             handles.append(Line2D([0], [0], color=col, lw=2.0, linestyle="-", label=text))
-        elif key in ("HBond", "HBond_Donor", "HBond_Acceptor"):
+        elif key in ("HBond", "HBond_Donor", "HBond_Acceptor", "Metal"):
             handles.append(
                 Line2D([0], [0], color=col, lw=1.8, linestyle=(0, (4.0, 2.8)), marker=">", markersize=5.5, label=text)
             )
@@ -6218,6 +6326,7 @@ def _build_circle_legend_handles(
         ("HBond_Acceptor_BB", "solid_arrow", "HBond_Acceptor", "H-Bond Acceptor (BB)"),
         ("HBond_Acceptor_SC", "dashed_arrow", "HBond_Acceptor", "H-Bond Acceptor (SC)"),
         ("Ionic", "dotted", "Ionic", "Salt Bridge"),
+        ("Metal", "dashed_arrow", "Metal", "Metal Coordination"),
         ("Pi_Stacking", "arom_solid", "Pi_Stacking", "π–π Stacking"),
         ("Cation_Pi", "arom_solid", "Cation_Pi", "Cation–π"),
         ("Hydrophobic", "spline", "Hydrophobic", "Hydrophobic Contact"),
