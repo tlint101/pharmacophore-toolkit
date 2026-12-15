@@ -457,7 +457,7 @@ class PLI:
         """
         lig_feats = self._classify_ligand_features()
         rows: list[dict] = []
-        hbond_pairs: set[tuple[tuple, int]] = set()
+        hbond_pairs: set[tuple[tuple, int, int]] = set()
         specific_contact_residues: set[tuple] = set()
 
         if include_hbonds:
@@ -466,7 +466,7 @@ class PLI:
             specific_contact_residues.update(r["_res_key"] for r in hb_rows)
 
         if include_ionic:
-            ionic_rows = self._detect_ionic(lig_feats, ionic_dist, hbond_pairs)
+            ionic_rows = self._detect_ionic(lig_feats, ionic_dist)
             rows.extend(ionic_rows)
             specific_contact_residues.update(r["_res_key"] for r in ionic_rows)
 
@@ -3049,7 +3049,7 @@ class PLI:
         lig_feats: dict,
         hbond_dist: float,
         hbond_angle: float,
-    ) -> tuple[list[dict], set[tuple[tuple, int]]]:
+    ) -> tuple[list[dict], set[tuple[tuple, int, int]]]:
         """
         Detect hydrogen bonds between pocket residues and ligand donors/acceptors.
         """
@@ -3076,12 +3076,13 @@ class PLI:
                     prot_acceptors.append((res, res_key, p_idx, atom_name, is_bb, p_atom, p_pos))
 
         best: dict[tuple[tuple, str, int], dict] = {}
+        hbond_pairs: set[tuple[tuple, int, int]] = set()
 
         # Ligand Donor -> Protein Acceptor
         for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
             d_atom = self.ligand.GetAtomWithIdx(lig_f_idx)
             d_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
-            for res, res_key, _, atom_name, is_bb, a_atom, a_pos in prot_acceptors:
+            for res, res_key, p_idx, atom_name, is_bb, a_atom, a_pos in prot_acceptors:
                 dist = float(np.linalg.norm(d_pos - a_pos))
                 if not (2.0 <= dist <= hbond_dist):
                     continue
@@ -3097,6 +3098,7 @@ class PLI:
                 )
                 if not ok:
                     continue
+                hbond_pairs.add((res_key, p_idx, lig_h_idx))
                 key = (res_key, "HBond_Donor", lig_h_idx)
                 if key not in best or dist < best[key]["distance"]:
                     best[key] = _make_row(
@@ -3105,7 +3107,7 @@ class PLI:
                     )
 
         # Protein Donor -> Ligand Acceptor
-        for res, res_key, _, atom_name, is_bb, d_atom, d_pos in prot_donors:
+        for res, res_key, p_idx, atom_name, is_bb, d_atom, d_pos in prot_donors:
             for lig_h_idx, lig_f_idx in lig_feats["acceptors"]:
                 a_atom = self.ligand.GetAtomWithIdx(lig_f_idx)
                 a_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
@@ -3124,6 +3126,7 @@ class PLI:
                 )
                 if not ok:
                     continue
+                hbond_pairs.add((res_key, p_idx, lig_h_idx))
                 key = (res_key, "HBond_Acceptor", lig_h_idx)
                 if key not in best or dist < best[key]["distance"]:
                     best[key] = _make_row(
@@ -3132,14 +3135,12 @@ class PLI:
                     )
 
         rows = list(best.values())
-        hbond_pairs = {(r["_res_key"], r["ligand_atom_indices"][0]) for r in rows}
         return rows, hbond_pairs
 
     def _detect_ionic(
         self,
         lig_feats: dict,
         ionic_dist: float,
-        hbond_pairs: set[tuple[tuple, int]],
     ) -> list[dict]:
         """
         Detect salt bridges / ionic interactions between oppositely charged ligand and protein atoms.
@@ -3166,8 +3167,6 @@ class PLI:
                     target_lig_atoms = lig_feats["pos_atoms"]
 
                 for l_idx in target_lig_atoms:
-                    if (res_key, l_idx) in hbond_pairs:
-                        continue
                     l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
                     dist = float(np.linalg.norm(p_pos - l_pos))
                     if dist <= ionic_dist:
@@ -3350,7 +3349,7 @@ class PLI:
     def _detect_clashes(
         self,
         clash_dist: float,
-        hbond_pairs: set[tuple[tuple, int]],
+        hbond_pairs: set[tuple[tuple, int, int]],
     ) -> list[dict]:
         """
         Detect non-H-bonding heavy-atom steric clashes below clash_dist Å.
@@ -3370,7 +3369,7 @@ class PLI:
                 p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
 
                 for l_idx in range(len(lig_positions)):
-                    if (res_key, l_idx) in hbond_pairs:
+                    if (res_key, p_idx, l_idx) in hbond_pairs:
                         continue
                     dist = float(np.linalg.norm(p_pos - lig_positions[l_idx]))
                     if dist < clash_dist:
@@ -3415,7 +3414,7 @@ class PLI:
         prot_donors = []
         prot_acceptors = []
         prot_halogens = []
-        hbond_pairs: set[tuple[tuple, int]] = set()
+        hbond_pairs: set[tuple[tuple, int, int]] = set()
         if need_h_or_xb:
             for res in pocket_residues:
                 res_key = _residue_key(res)
@@ -3456,7 +3455,7 @@ class PLI:
                             acceptor_conf=prot_conf,
                         )
                         if ok:
-                            hbond_pairs.add((res_key, lig_h_idx))
+                            hbond_pairs.add((res_key, p_idx, lig_h_idx))
                             if "HBDonor" in active_set:
                                 _record("HBDonor", res_key, lig_h_idx, p_idx)
 
@@ -3478,7 +3477,7 @@ class PLI:
                             acceptor_conf=lig_conf_full,
                         )
                         if ok:
-                            hbond_pairs.add((res_key, lig_h_idx))
+                            hbond_pairs.add((res_key, p_idx, lig_h_idx))
                             if "HBAcceptor" in active_set:
                                 _record("HBAcceptor", res_key, lig_h_idx, p_idx)
 
@@ -3654,7 +3653,7 @@ class PLI:
                     p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
                     dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
                     for l_idx in np.where(dists < clash_cutoff)[0]:
-                        if (res_key, int(l_idx)) not in hbond_pairs:
+                        if (res_key, p_idx, int(l_idx)) not in hbond_pairs:
                             _record("Clash", res_key, int(l_idx), p_idx)
 
         if not count:
