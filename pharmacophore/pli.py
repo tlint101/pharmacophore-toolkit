@@ -3114,6 +3114,7 @@ class PLI:
 
         best: dict[tuple[tuple, str, int], dict] = {}
         hbond_pairs: set[tuple[tuple, int, int]] = set()
+        max_h_dist = max(DEFAULT_HBOND_H_DIST, hbond_dist - 0.5)
 
         # Ligand Donor -> Protein Acceptor
         for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
@@ -3132,6 +3133,7 @@ class PLI:
                     DEFAULT_HBOND_HEAVY_ANGLE,
                     acceptor_atom=a_atom,
                     acceptor_conf=prot_conf,
+                    max_h_dist=max_h_dist,
                 )
                 if not ok:
                     continue
@@ -3160,6 +3162,7 @@ class PLI:
                     DEFAULT_HBOND_HEAVY_ANGLE,
                     acceptor_atom=a_atom,
                     acceptor_conf=lig_conf_full,
+                    max_h_dist=max_h_dist,
                 )
                 if not ok:
                     continue
@@ -3538,6 +3541,7 @@ class PLI:
                             c_pos = np.array(prot_conf.GetAtomPosition(c_nbrs[0].GetIdx()), dtype=float)
                             prot_halogens.append((res_key, p_idx, p_pos, c_pos))
 
+        max_h_dist = max(DEFAULT_HBOND_H_DIST, cutoffs["hbond_dist"] - 0.5)
         if "HBDonor" in active_set or "Clash" in active_set:
             for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
                 d_atom = mol_full.GetAtomWithIdx(lig_f_idx)
@@ -3554,6 +3558,7 @@ class PLI:
                             DEFAULT_HBOND_HEAVY_ANGLE,
                             acceptor_atom=a_atom,
                             acceptor_conf=prot_conf,
+                            max_h_dist=max_h_dist,
                         )
                         if ok:
                             hbond_pairs.add((res_key, p_idx, lig_h_idx))
@@ -3576,6 +3581,7 @@ class PLI:
                             DEFAULT_HBOND_HEAVY_ANGLE,
                             acceptor_atom=a_atom,
                             acceptor_conf=lig_conf_full,
+                            max_h_dist=max_h_dist,
                         )
                         if ok:
                             hbond_pairs.add((res_key, p_idx, lig_h_idx))
@@ -3867,20 +3873,30 @@ def _eval_hbond_geometry(
     max_h_dist: float = DEFAULT_HBOND_H_DIST,
 ) -> tuple[bool, Optional[float]]:
     """
-    Validate hydrogen-bond angle using explicit H neighbors (and optional acceptor heavy-neighbor angle)
-    when present, falling back to heavy-atom antecedent geometry on unprotonated structures.
+    Validate hydrogen-bond geometry using explicit H neighbors when present, falling back to
+    heavy-atom antecedent geometry on unprotonated structures, and enforcing acceptor
+    heavy-neighbor angle checks on both branches.
     """
+    acc_heavy_pos = (
+        [
+            np.array(acceptor_conf.GetAtomPosition(nbr.GetIdx()), dtype=float)
+            for nbr in acceptor_atom.GetNeighbors()
+            if nbr.GetAtomicNum() > 1
+        ]
+        if acceptor_atom is not None and acceptor_conf is not None
+        else []
+    )
+
+    def _acceptor_angle_ok(ref_pos: np.ndarray) -> bool:
+        if not acc_heavy_pos:
+            return True
+        acc_angles = [_angle_deg(ref_pos, acceptor_pos, p) for p in acc_heavy_pos]
+        return float(np.mean(acc_angles)) >= min_acceptor_angle and min(acc_angles) >= min(
+            75.0, min_acceptor_angle
+        )
+
     h_neighbors = [nbr for nbr in donor_atom.GetNeighbors() if nbr.GetAtomicNum() == 1]
     if h_neighbors:
-        acc_heavy_pos = (
-            [
-                np.array(acceptor_conf.GetAtomPosition(nbr.GetIdx()), dtype=float)
-                for nbr in acceptor_atom.GetNeighbors()
-                if nbr.GetAtomicNum() > 1
-            ]
-            if acceptor_atom is not None and acceptor_conf is not None
-            else []
-        )
         best_ang = -1.0
         best_pass_ang = -1.0
         best_ok = False
@@ -3888,11 +3904,7 @@ def _eval_hbond_geometry(
             h_pos = np.array(donor_conf.GetAtomPosition(h_atom.GetIdx()), dtype=float)
             h_acc_dist = float(np.linalg.norm(h_pos - acceptor_pos))
             ang = _angle_deg(donor_pos, h_pos, acceptor_pos)
-            acc_ok = True
-            if acc_heavy_pos:
-                acc_angles = [_angle_deg(h_pos, acceptor_pos, p) for p in acc_heavy_pos]
-                acc_ok = float(np.mean(acc_angles)) >= min_acceptor_angle and min(acc_angles) >= 75.0
-            ok_h = h_acc_dist <= max_h_dist and ang >= min_h_angle and acc_ok
+            ok_h = h_acc_dist <= max_h_dist and ang >= min_h_angle and _acceptor_angle_ok(h_pos)
             if ang > best_ang:
                 best_ang = ang
             if ok_h and ang > best_pass_ang:
@@ -3900,9 +3912,10 @@ def _eval_hbond_geometry(
                 best_ok = True
         return best_ok, (best_pass_ang if best_ok else best_ang)
 
+    acc_ok = _acceptor_angle_ok(donor_pos)
     heavy_neighbors = [nbr for nbr in donor_atom.GetNeighbors() if nbr.GetAtomicNum() > 1]
     if not heavy_neighbors:
-        return True, None
+        return acc_ok, None
 
     angles = [
         _angle_deg(
@@ -3913,8 +3926,8 @@ def _eval_hbond_geometry(
         for nbr in heavy_neighbors
     ]
     mean_ang = float(np.mean(angles))
-    passed = mean_ang >= min_heavy_angle and min(angles) >= 75.0
-    return passed, mean_ang
+    donor_ok = mean_ang >= min_heavy_angle and min(angles) >= min(75.0, min_heavy_angle)
+    return (donor_ok and acc_ok), mean_ang
 
 
 def _cation_pi_angle(cation_pos: np.ndarray, ring_cent: np.ndarray, ring_norm: np.ndarray) -> float:
