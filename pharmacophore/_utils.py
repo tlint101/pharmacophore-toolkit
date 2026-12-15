@@ -128,6 +128,25 @@ def sanitize_pymol_name(name: Optional[str], fallback: str = "Mol") -> str:
     return cleaned or fallback
 
 
+def pymol_resi_expr(res_num: int, ins_code: str = "") -> str:
+    """
+    Format a PDB residue number and optional insertion code for PyMOL ``resi`` selection syntax,
+    escaping negative residue indices.
+
+    :param res_num: int
+        PDB residue sequence number (may be negative).
+    :param ins_code: str
+        Optional PDB insertion code (e.g., ``'A'``). Non-alphanumeric characters are stripped.
+
+    :return: str
+        PyMOL ``resi`` token such as ``'60'``, ``'60A'``, ``r'\\-5'``, or ``r'\\-5A'``.
+    """
+    rnum = int(res_num)
+    base = rf"\-{abs(rnum)}" if rnum < 0 else str(rnum)
+    ins = "".join(ch for ch in str(ins_code or "").strip() if ch.isalnum())
+    return f"{base}{ins}"
+
+
 def unique_pymol_names(names: list[str]) -> list[str]:
     """
     Sanitize a list of molecule names and disambiguate case-insensitive duplicates so PyMOL

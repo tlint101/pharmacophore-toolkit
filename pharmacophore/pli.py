@@ -58,6 +58,7 @@ from pharmacophore._utils import (
     import_marimo,
     is_hbond_acceptor_nitrogen,
     json_for_script,
+    pymol_resi_expr,
     resolve_color_palette,
     resolve_pml_output_paths,
     rgb_to_hex as _rgb_to_hex,
@@ -71,6 +72,7 @@ _NEG_ACID_O_QUERY = Chem.MolFromSmarts("[$([OX1-,OX2H1][CX3,SX4,PX4]=O)]")
 _SUMMARY_COLUMNS = [
     "residue_name",
     "residue_number",
+    "insertion_code",
     "chain",
     "is_backbone",
     "interaction_type",
@@ -371,11 +373,12 @@ class PLI:
     def pocket_summary(self, mol: Union[int, str] = 0) -> pd.DataFrame:
         """
         Return a summary DataFrame of all receptor residues within pocket_cutoff of the selected ligand.
+
         :param mol: Union[int, str]
             0-based index or molecule name specifying which loaded ligand to summarize. Defaults to ``0``.
         :return: pd.DataFrame
-            Columns: residue_name, pdb_residue_name, residue_number, chain, min_distance, num_heavy_atoms,
-            is_water, is_metal.
+            Columns: residue_name, pdb_residue_name, residue_number, insertion_code, chain, min_distance,
+            num_heavy_atoms, is_water, is_metal.
         """
         entry = self._ligand_entries[self._resolve_ligand_index(mol)]
         rows = [
@@ -383,6 +386,7 @@ class PLI:
                 "residue_name": r["residue_name"],
                 "pdb_residue_name": r["pdb_residue_name"],
                 "residue_number": r["residue_number"],
+                "insertion_code": r["insertion_code"],
                 "chain": r["chain"],
                 "min_distance": r["min_distance"],
                 "num_heavy_atoms": len(r["heavy_atom_indices"]),
@@ -397,6 +401,7 @@ class PLI:
                 "residue_name",
                 "pdb_residue_name",
                 "residue_number",
+                "insertion_code",
                 "chain",
                 "min_distance",
                 "num_heavy_atoms",
@@ -518,7 +523,14 @@ class PLI:
         for row in rows:
             row.pop("_res_key", None)
 
-        rows.sort(key=lambda r: (r["chain"], r["residue_number"], r["interaction_type"]))
+        rows.sort(
+            key=lambda r: (
+                r["chain"],
+                r["residue_number"],
+                r.get("insertion_code", ""),
+                r["interaction_type"],
+            )
+        )
         self._interaction_records = rows
 
         columns = _DETAILED_COLUMNS if detailed else _SUMMARY_COLUMNS
@@ -2230,9 +2242,11 @@ class PLI:
         bond_px = float(np.median(lig_bond_px_list)) if lig_bond_px_list else 54.0
         lig_centroid = lig_pts_px.mean(axis=0)
 
-        pocket_lookup: dict[tuple[str, int, str], dict] = {}
+        pocket_lookup: dict[tuple[str, int, str, str], dict] = {}
         for pres in self.pocket_residues:
-            pocket_lookup[(pres["chain"], pres["residue_number"], pres["residue_name"])] = pres
+            pocket_lookup[
+                (pres["chain"], int(pres["residue_number"]), pres.get("insertion_code", ""), pres["residue_name"])
+            ] = pres
 
         # Deduplicate directed (non-hydrophobic) draw_records to one circle per unique residue;
         # hydrophobic-only residues are rendered via hydrophobic contour splines + stacked labels.
@@ -2240,15 +2254,14 @@ class PLI:
         for rec in active_records:
             if rec["interaction_type"] == "Hydrophobic":
                 continue
-            pmeta = pocket_lookup.get((rec["chain"], rec["residue_number"], rec["residue_name"]), {})
-            ins_code = pmeta.get("insertion_code", "")
+            ins_code = rec.get("insertion_code", "")
             ukey = (rec["chain"], int(rec["residue_number"]), ins_code, rec["residue_name"])
             residue_groups.setdefault(ukey, []).append(rec)
 
         raw_specs: list[dict] = []
         for ukey, recs in residue_groups.items():
             chain_id, res_num, ins_code, res_name = ukey
-            pmeta = pocket_lookup.get((chain_id, res_num, res_name), {})
+            pmeta = pocket_lookup.get((chain_id, res_num, ins_code, res_name), {})
             pdb_res_name = pmeta.get("pdb_residue_name", res_name)
             is_water = bool(pmeta.get("is_water", res_name in WATER_RESIDUES))
             is_metal = bool(pmeta.get("is_metal", res_name in METAL_RESIDUES))
@@ -2355,6 +2368,7 @@ class PLI:
                 0 if s["has_connector"] else 1,
                 s["ukey"][0],
                 s["ukey"][1],
+                s["ukey"][2],
                 s["ukey"][3],
             )
         )
@@ -2502,12 +2516,13 @@ class PLI:
                     }
                 )
 
-        circle_res_keys = {(c["ukey"][0], int(c["ukey"][1]), c["ukey"][3]) for c in circles_out}
+        circle_res_keys = {(c["ukey"][0], int(c["ukey"][1]), c["ukey"][2], c["ukey"][3]) for c in circles_out}
         hydro_only_records = [
             r
             for r in active_records
             if r["interaction_type"] == "Hydrophobic"
-            and (r["chain"], int(r["residue_number"]), r["residue_name"]) not in circle_res_keys
+            and (r["chain"], int(r["residue_number"]), r.get("insertion_code", ""), r["residue_name"])
+            not in circle_res_keys
         ]
         polar_lig_heavy_atoms = {
             r["ligand_atom_indices"][0]
@@ -2634,6 +2649,7 @@ class PLI:
             gkey = (
                 rec["chain"],
                 rec["residue_number"],
+                rec.get("insertion_code", ""),
                 rec["residue_name"],
                 rec["is_backbone"],
                 "arom" if is_arom else "polar",
@@ -2644,7 +2660,7 @@ class PLI:
         used_targets: list[np.ndarray] = []
 
         # Order around ligand consistently (aromatic/backbone/sidechain sorted deterministically)
-        for gkey in sorted(grouped_records.keys(), key=lambda x: (x[0], x[1], x[4])):
+        for gkey in sorted(grouped_records.keys(), key=lambda x: (x[0], x[1], x[2], x[5])):
             recs = grouped_records[gkey]
             recs_sorted = sorted(recs, key=lambda r: r["distance"])
             primary = recs_sorted[0]
@@ -2655,6 +2671,7 @@ class PLI:
                 primary["residue_number"],
                 primary["chain"],
                 include_chain=include_chain,
+                ins_code=primary.get("insertion_code", ""),
             )
             tpl = _build_residue_2d_template(
                 residue_name=primary["residue_name"],
@@ -2666,7 +2683,7 @@ class PLI:
             )
 
             primary_xy = lig_pts[list(lig_idxs)].mean(axis=0)
-            is_arom_group = gkey[4] == "arom"
+            is_arom_group = gkey[5] == "arom"
             if len(recs_sorted) > 1 and not is_arom_group:
                 anchor_xy = np.mean(
                     [lig_pts[list(r["ligand_atom_indices"])].mean(axis=0) for r in recs_sorted],
@@ -3827,6 +3844,7 @@ def _make_row(
         "_res_key": res_key,
         "residue_name": res_entry["residue_name"],
         "residue_number": res_entry["residue_number"],
+        "insertion_code": res_entry.get("insertion_code", ""),
         "chain": res_entry["chain"],
         "is_backbone": bool(is_backbone),
         "interaction_type": interaction_type,
@@ -4225,12 +4243,6 @@ def _finalize_matplotlib_figure(
     return fig
 
 
-def _pymol_resi_expr(res_num: int) -> str:
-    """Format a residue number for PyMOL selection syntax, escaping negative indices."""
-    rnum = int(res_num)
-    return rf"\-{abs(rnum)}" if rnum < 0 else str(rnum)
-
-
 def _write_single_pli_pml(
     pli: "PLI",
     savepath_str: str,
@@ -4306,7 +4318,7 @@ def _write_single_pli_pml(
         f.write("recolor\n\n")
 
         unique_residues = sorted(
-            {(rec["chain"], int(rec["residue_number"])) for rec in pli._interaction_records}
+            {(rec["chain"], int(rec["residue_number"]), rec.get("insertion_code", "")) for rec in pli._interaction_records}
         )
         if unique_residues:
             has_pocket = True
@@ -4323,8 +4335,10 @@ def _write_single_pli_pml(
                 scope_parts.append("solvent")
             scope_expr = scope_parts[0] if len(scope_parts) == 1 else f"({' or '.join(scope_parts)})"
             clauses = [
-                f"(chain {ch} and resi {_pymol_resi_expr(rnum)})" if ch else f"(resi {_pymol_resi_expr(rnum)})"
-                for ch, rnum in unique_residues
+                f"(chain {ch} and resi {pymol_resi_expr(rnum, ins)})"
+                if ch
+                else f"(resi {pymol_resi_expr(rnum, ins)})"
+                for ch, rnum, ins in unique_residues
             ]
             f.write(f"select {pocket_sel}, {scope_expr} and ({' or '.join(clauses)})\n")
             f.write("deselect\n")
@@ -4358,7 +4372,9 @@ def _write_single_pli_pml(
             rnum_int = int(rec["residue_number"])
             res_part = sanitize_pymol_name(str(rec["residue_name"]), fallback="RES")
             rnum_part = f"_m{abs(rnum_int)}" if rnum_int < 0 else str(rnum_int)
-            obj_name = f"{mol_prefix}_{prefix}_{res_part}{rnum_part}_{dash_idx}"
+            ins_raw = rec.get("insertion_code", "")
+            ins_part = sanitize_pymol_name(ins_raw, fallback="") if ins_raw else ""
+            obj_name = f"{mol_prefix}_{prefix}_{res_part}{rnum_part}{ins_part}_{dash_idx}"
             color_key = (
                 (itype if split_hbonds else "HBond")
                 if itype in ("HBond_Donor", "HBond_Acceptor")
@@ -4462,30 +4478,32 @@ def _prepare_view_payload(
 
     prot_conf = pli.protein.GetConformer()
     res_lookup = {
-        (res["chain"], int(res["residue_number"])): res
+        (res["chain"], int(res["residue_number"]), res.get("insertion_code", "")): res
         for res in pli.pocket_residues
     }
 
     chains = {rec["chain"] for rec in pli._interaction_records if rec.get("chain")}
     multi_chain = len(chains) > 1
 
-    seen_res: dict[tuple[str, int], dict] = {}
+    seen_res: dict[tuple[str, int, str], dict] = {}
     for rec in pli._interaction_records:
-        rk = (rec["chain"], int(rec["residue_number"]))
+        rk = (rec["chain"], int(rec["residue_number"]), rec.get("insertion_code", ""))
         if rk not in seen_res:
             seen_res[rk] = rec
 
     pocket_sels: list[dict] = []
     residue_labels: list[dict] = []
-    for (ch, rnum) in sorted(seen_res.keys(), key=lambda x: (x[0], x[1])):
-        rec = seen_res[(ch, rnum)]
-        sel = {"model": 0, "resi": rnum}
+    for (ch, rnum, ins_code) in sorted(seen_res.keys(), key=lambda x: (x[0], x[1], x[2])):
+        rec = seen_res[(ch, rnum, ins_code)]
+        sel: dict[str, Union[str, int]] = {"model": 0, "resi": rnum}
         if ch:
             sel["chain"] = ch
+        if ins_code:
+            sel["icode"] = ins_code
         pocket_sels.append(sel)
 
         if show_labels:
-            res_entry = res_lookup.get((ch, rnum))
+            res_entry = res_lookup.get((ch, rnum, ins_code))
             anchor = None
             if res_entry is not None:
                 for p_idx in res_entry["heavy_atom_indices"]:
@@ -4502,7 +4520,7 @@ def _prepare_view_payload(
 
             residue_labels.append({
                 "text": _format_poseview_label(
-                    rec["residue_name"], rnum, ch, include_chain=multi_chain
+                    rec["residue_name"], rnum, ch, include_chain=multi_chain, ins_code=ins_code
                 ),
                 "x": anchor[0],
                 "y": anchor[1],
@@ -5143,15 +5161,17 @@ def _format_poseview_label(
     residue_number: int,
     chain: str,
     include_chain: bool = True,
+    ins_code: str = "",
 ) -> str:
     """
     Format a 2D protein-ligand interaction figure with residue labels such as 'Phe97A' or 'HOH12A'.
     """
     ch = chain if (include_chain and chain) else ""
+    ins = str(ins_code or "").strip()
     canon = AMINO_ACID_ALIASES.get(residue_name.upper(), residue_name.upper())
     if canon in STANDARD_AMINO_ACIDS:
-        return f"{canon.capitalize()}{residue_number}{ch}"
-    return f"{residue_name.upper()}{residue_number}{ch}"
+        return f"{canon.capitalize()}{residue_number}{ins}{ch}"
+    return f"{residue_name.upper()}{residue_number}{ins}{ch}"
 
 
 def _build_residue_2d_template(
@@ -5785,6 +5805,7 @@ def _build_hydrophobic_splines_and_labels(
                 rec["residue_number"],
                 rec["chain"],
                 include_chain=include_chain,
+                ins_code=rec.get("insertion_code", ""),
             )
             if lbl not in seen_lbls:
                 seen_lbls.add(lbl)

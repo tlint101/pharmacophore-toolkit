@@ -27,6 +27,7 @@ from pharmacophore.constants import (
 from pharmacophore._utils import (
     import_marimo,
     json_for_script,
+    pymol_resi_expr,
     resolve_color_palette,
     resolve_pml_output_paths,
     rgb_to_hex,
@@ -48,6 +49,27 @@ def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[f
     if color is not None:
         hex_map.update({k: rgb_to_hex(rgb_map[k], uppercase=True) for k in color})
     return rgb_map, hex_map
+
+
+def _build_pocket_sels(residues) -> list[dict]:
+    """Build deduplicated 3Dmol pocket residue selectors preserving non-empty insertion codes."""
+    seen: set[tuple[str, int, str]] = set()
+    pocket_sels: list[dict] = []
+    for res in residues:
+        if res["is_water"]:
+            continue
+        icode = res.get("insertion_code", "")
+        rk = (res["chain"], int(res["residue_number"]), icode)
+        if rk in seen:
+            continue
+        seen.add(rk)
+        sel: dict[str, Union[str, int]] = {"model": 0, "resi": rk[1]}
+        if rk[0]:
+            sel["chain"] = rk[0]
+        if icode:
+            sel["icode"] = icode
+        pocket_sels.append(sel)
+    return pocket_sels
 
 
 def _gaussian_kernel_1d(sigma_vox: float) -> np.ndarray:
@@ -1488,7 +1510,8 @@ class Cliffs:
         :param field_kwargs: dict
             Additional keyword arguments forwarded to :meth:`calc_fields`.
         :return: pd.DataFrame
-            Ranked pocket cliff attribution table.
+            Ranked pocket cliff attribution table including ``residue``, ``residue_number``, ``insertion_code``,
+            ``chain``, field overlap scores, contact/clash fractions, and ``cliff_score``.
         """
         if self._pli is None:
             raise ValueError(
@@ -1607,6 +1630,7 @@ class Cliffs:
                 {
                     "residue": res_label,
                     "residue_number": rnum,
+                    "insertion_code": icode,
                     "chain": chain,
                     "dominant_field": dominant if max_field > 1e-4 else "None",
                     "elec_pos_score": round(scores["ElecPos"], 4),
@@ -1623,7 +1647,10 @@ class Cliffs:
 
         out = pd.DataFrame(rows)
         if not out.empty:
-            out = out.sort_values(["cliff_score", "residue_number"], ascending=[False, True]).reset_index(drop=True)
+            out = out.sort_values(
+                ["cliff_score", "residue_number", "insertion_code"],
+                ascending=[False, True, True],
+            ).reset_index(drop=True)
         return out
 
     def output_cliffs(
@@ -1932,18 +1959,7 @@ class Cliffs:
         if self.protein_path is not None and self._pli is not None:
             with open(self.protein_path, "r") as f:
                 pdb_text = f.read()
-            seen: set[tuple[str, int]] = set()
-            for res in self._pli._ligand_entries[mol_idx]["pocket_residues"]:
-                if res["is_water"]:
-                    continue
-                rk = (res["chain"], int(res["residue_number"]))
-                if rk in seen:
-                    continue
-                seen.add(rk)
-                sel: dict[str, Union[str, int]] = {"model": 0, "resi": rk[1]}
-                if rk[0]:
-                    sel["chain"] = rk[0]
-                pocket_sels.append(sel)
+            pocket_sels = _build_pocket_sels(self._pli._ligand_entries[mol_idx]["pocket_residues"])
 
         return {
             "mol_name": self.mol_names[mol_idx],
@@ -2129,19 +2145,9 @@ class Cliffs:
         if self.protein_path is not None and self._pli is not None:
             with open(self.protein_path, "r") as f:
                 pdb_text = f.read()
-            seen: set[tuple[str, int]] = set()
-            for entry in self._pli._ligand_entries:
-                for res in entry["pocket_residues"]:
-                    if res["is_water"]:
-                        continue
-                    rk = (res["chain"], int(res["residue_number"]))
-                    if rk in seen:
-                        continue
-                    seen.add(rk)
-                    sel: dict[str, Union[str, int]] = {"model": 0, "resi": rk[1]}
-                    if rk[0]:
-                        sel["chain"] = rk[0]
-                    pocket_sels.append(sel)
+            pocket_sels = _build_pocket_sels(
+                res for entry in self._pli._ligand_entries for res in entry["pocket_residues"]
+            )
 
         grid_meta = {
             "shape": [int(d) for d in self.grid_shape],
@@ -2478,12 +2484,12 @@ def _write_single_field_pml(
     if pocket_residues and pocket_repr is not None:
         sel_parts = []
         for row in pocket_residues:
-            rnum = int(row["residue_number"])
+            resi_expr = pymol_resi_expr(row["residue_number"], row.get("insertion_code", ""))
             ch = str(row.get("chain", "")).strip()
             if ch:
-                sel_parts.append(f"(chain {ch} and resi {rnum})")
+                sel_parts.append(f"(chain {ch} and resi {resi_expr})")
             else:
-                sel_parts.append(f"(resi {rnum})")
+                sel_parts.append(f"(resi {resi_expr})")
         if sel_parts:
             sel_name = f"{prefix}_cliff_pocket"
             expr = f"polymer.protein and ({' or '.join(sel_parts)})"
