@@ -3,7 +3,7 @@ Protein–Ligand Interactions (PLI): receptor/ligand loading, 3D contact detecti
 PyMOL .pml generation, structure-based pharmacophores, and protein-ligand interaction 2D diagrams.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import io
 import itertools
 import math
@@ -702,8 +702,7 @@ class PLI:
         if not isinstance(show_progress, bool):
             raise TypeError(f"show_progress must be a bool, got {show_progress!r}.")
 
-        if show_chain not in (True, False, "auto"):
-            raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+        _resolve_show_chain(show_chain, ())
 
         if isinstance(interactions, str):
             preset = interactions.strip().lower()
@@ -748,7 +747,7 @@ class PLI:
         else:
             names_list = list(self.mol_names)
 
-        per_mol_hits: list[dict[tuple[str, tuple], int]] = []
+        per_mol_hits: list[dict[tuple[str, tuple], set]] = []
         per_mol_meta: list[tuple[str, str]] = []
         res_meta: dict[tuple, dict] = {}
         active_pairs: set[tuple[str, tuple]] = set()
@@ -776,13 +775,9 @@ class PLI:
                 mode="counts",
                 exclude_specific_hydro=False,
             )
-            hits = (
-                {k: 1 for k, v in raw_hits.items() if v}
-                if not count
-                else {k: len(v) for k, v in raw_hits.items() if v}
-            )
-            per_mol_hits.append(hits)
-            active_pairs.update(k for k, v in hits.items() if v > 0)
+            non_empty_hits = {k: v for k, v in raw_hits.items() if v}
+            per_mol_hits.append(non_empty_hits)
+            active_pairs.update(non_empty_hits.keys())
 
         if drop_empty:
             pairs_to_emit = active_pairs
@@ -838,13 +833,17 @@ class PLI:
             row: dict[str, Union[str, int]] = {"name": mol_name, "smiles": smiles}
             for col in col_names:
                 row[col] = 0
-            for pair, val in hits.items():
+            col_units: dict[str, set] = {}
+            for pair, units in hits.items():
                 col = pair_to_col.get(pair)
-                if col is not None and val > 0:
+                if col is not None and units:
                     if not count:
                         row[col] = 1
                     else:
-                        row[col] = int(row[col]) + int(val)
+                        col_units.setdefault(col, set()).update(units)
+            if count:
+                for col, units in col_units.items():
+                    row[col] = len(units)
             records.append(row)
 
         df = pd.DataFrame(records, columns=["name", "smiles", *col_names])
@@ -1557,8 +1556,7 @@ class PLI:
             )
         style_norm = style.strip().lower()
 
-        if show_chain not in (True, False, "auto"):
-            raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+        _resolve_show_chain(show_chain, ())
 
         if (
             isinstance(dpi, bool)
@@ -1601,11 +1599,7 @@ class PLI:
                 if draw_include_ionic or r["interaction_type"] != "Ionic"
             ]
 
-            if show_chain == "auto":
-                chains = {r["chain"] for r in draw_records if r.get("chain")}
-                include_chain = len(chains) > 1
-            else:
-                include_chain = bool(show_chain)
+            include_chain = _resolve_show_chain(show_chain, (r.get("chain", "") for r in draw_records))
 
             if style_norm == "circles":
                 return self._draw_circle_diagram(
@@ -4067,16 +4061,58 @@ def _is_protein_hydrophobic_atom(res: dict, atom_name: str, p_atom: Chem.Atom) -
     return False
 
 
-_RES_TAG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*?)(-?\d+)([A-Za-z]*)$")
+_SHORT_RESIDUE_NAMES = frozenset(
+    METAL_RESIDUES | {"DA", "DG", "DC", "DT", "DI", "DU", "A", "C", "G", "U", "T", "I"}
+)
+_RES_TAG_PATTERNS = (
+    # Standard 3+ letter residue names (ASP173A, SER-5A, LEU60AA, GLY42)
+    re.compile(r"^([A-Za-z]{3,})(-?\d+)([A-Za-z]*)$"),
+    # Leading- or middle-digit 2-3 char CCD names (2MG105A, 1MA42A, H2O501A, 5MU12)
+    re.compile(r"^([0-9][A-Za-z]{1,2}|[A-Za-z][0-9][A-Za-z])(-?\d+)([A-Za-z]*)$"),
+    # Negative residue numbers with any 1-3 char residue name (SO4-5A, ZN-1A)
+    re.compile(r"^([A-Za-z0-9]{1,3})(-\d+)([A-Za-z]*)$"),
+)
+_RES_TAG_SHORT_RE = re.compile(r"^([A-Za-z]{1,2})(\d+)([A-Za-z]*)$")
+_RES_TAG_ALNUM3_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]{2})(\d+)([A-Za-z]*)$")
+_RES_TAG_FALLBACK_RE = re.compile(r"^([A-Za-z0-9]{1,3}?)(-?\d+)([A-Za-z]*)$")
 
 
 def _parse_residue_tag_sort_key(res_tag: str) -> tuple:
-    """Parse '<RES><NUM>[CHAIN]' into a sequence-ordered sort key."""
-    match = _RES_TAG_RE.match(str(res_tag))
-    if not match:
-        return (float("inf"), "", str(res_tag), str(res_tag))
+    """
+    Parse a residue tag (e.g. ``'ASP173A'``, ``'SER-5A'``, ``'SO4105A'``, ``'2MG105A'``,
+    ``'ZN401A'``, ``'LEU60A:A'``, or ``'ASP10:1'``) into ``(res_num, ins_code, chain, res_name, res_tag)``.
+    """
+    tag = str(res_tag)
+    if ":" in tag:
+        head, explicit_chain = tag.rsplit(":", 1)
+    else:
+        head, explicit_chain = tag, None
+
+    match = None
+    for pat in _RES_TAG_PATTERNS:
+        match = pat.match(head)
+        if match is not None:
+            break
+
+    if match is None:
+        m_short = _RES_TAG_SHORT_RE.match(head)
+        if m_short is not None and m_short.group(1).upper() in _SHORT_RESIDUE_NAMES:
+            match = m_short
+        else:
+            match = _RES_TAG_ALNUM3_RE.match(head) or _RES_TAG_FALLBACK_RE.match(head)
+
+    if match is None:
+        return (float("inf"), "", "", tag, tag)
+
     res_name, res_num_str, suffix = match.groups()
-    return (int(res_num_str), suffix, res_name, str(res_tag))
+    if explicit_chain is not None:
+        ins_code, chain = suffix, explicit_chain
+    elif len(suffix) >= 2:
+        ins_code, chain = suffix[0], suffix[1:]
+    else:
+        ins_code, chain = "", suffix
+
+    return (int(res_num_str), ins_code, chain, res_name, tag)
 
 
 def _resolve_pli_axes_box(
@@ -4486,8 +4522,7 @@ def _prepare_view_payload(
         for res in pli.pocket_residues
     }
 
-    chains = {rec["chain"] for rec in pli._interaction_records if rec.get("chain")}
-    multi_chain = len(chains) > 1
+    multi_chain = _resolve_show_chain("auto", (rec.get("chain", "") for rec in pli._interaction_records))
 
     seen_res: dict[tuple[str, int, str], dict] = {}
     for rec in pli._interaction_records:
@@ -4757,11 +4792,14 @@ def _render_pli_marimo(
     return mo.iframe(html, height=f"{height + 65}px")
 
 
-def _format_table_residue_tag(res_entry: dict, include_chain: bool) -> str:
-    """Format an uppercase 3-letter residue header tag such as 'ASP173' or 'ASP173A'."""
-    ch = res_entry["chain"] if (include_chain and res_entry["chain"]) else ""
-    ins = res_entry.get("insertion_code", "")
-    return f"{res_entry['residue_name']}{res_entry['residue_number']}{ins}{ch}"
+def _resolve_show_chain(show_chain: Union[bool, str], chains: Iterable[Optional[str]]) -> bool:
+    """Validate ``show_chain`` (strict bool or ``'auto'``) and resolve whether to include chain IDs."""
+    if not (isinstance(show_chain, bool) or show_chain == "auto"):
+        raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+    if show_chain == "auto":
+        distinct_chains = {str(ch or "").strip() for ch in chains}
+        return len(distinct_chains) > 1
+    return show_chain
 
 
 def _format_table_residue_tags(
@@ -4769,18 +4807,48 @@ def _format_table_residue_tags(
     *,
     show_chain: Union[bool, str] = True,
 ) -> list[str]:
-    """Format uppercase residue header tags aligned 1-to-1 with ``residues``."""
-    if not (isinstance(show_chain, bool) or show_chain == "auto"):
-        raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+    """
+    Format uppercase residue header tags aligned 1-to-1 with ``residues``.
+
+    When ``include_chain`` resolves to ``True``, keeps compact legacy tags (e.g. ``'ASP173A'``,
+    ``'LEU60AA'``) whenever unambiguous, and inserts a ``':'`` chain delimiter (e.g. ``'ASP10:1'``,
+    ``'LEU60:A'``) for numeric chains or whenever two distinct residues would otherwise share the
+    same raw tag.
+    """
     res_list = list(residues)
+    include_chain = _resolve_show_chain(show_chain, (r.get("chain", "") for r in res_list))
     if not res_list:
         return []
-    if show_chain == "auto":
-        distinct_chains = {r["chain"] for r in res_list if r["chain"]}
-        include_chain = len(distinct_chains) > 1
-    else:
-        include_chain = bool(show_chain)
-    return [_format_table_residue_tag(r, include_chain) for r in res_list]
+    if not include_chain:
+        return [
+            f"{r['residue_name']}{int(r['residue_number'])}{str(r.get('insertion_code', '') or '').strip()}"
+            for r in res_list
+        ]
+
+    parsed = [
+        (
+            str(r["residue_name"]),
+            int(r["residue_number"]),
+            str(r.get("insertion_code", "") or "").strip(),
+            str(r.get("chain", "") or "").strip(),
+        )
+        for r in res_list
+    ]
+    raw_to_identities: dict[str, set[tuple[str, int, str, str]]] = {}
+    for ident in parsed:
+        res_name, res_num, ins, ch = ident
+        raw_tag = f"{res_name}{res_num}{ins}{ch}"
+        raw_to_identities.setdefault(raw_tag, set()).add(ident)
+
+    tags: list[str] = []
+    for res_name, res_num, ins, ch in parsed:
+        raw_tag = f"{res_name}{res_num}{ins}{ch}"
+        needs_colon = bool(ch) and (ch[0].isdigit() or len(raw_to_identities[raw_tag]) > 1)
+        if needs_colon:
+            tags.append(f"{res_name}{res_num}{ins}:{ch}")
+        else:
+            tags.append(raw_tag)
+    return tags
 
 
 def _prepare_barcode_rows(
