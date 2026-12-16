@@ -1,4 +1,3 @@
-import math
 import os
 import collections
 import pandas as pd
@@ -14,17 +13,14 @@ from pharmacophore.constants import (
     FEATURE_COLORS,
 )
 from pharmacophore._utils import (
+    coincident_feature_wedges,
+    extract_mol_name,
     format_pymol_split_spheres_block,
+    normalize_mol_names,
     resolve_color_palette,
     resolve_pml_output_paths,
     sanitize_pymol_name,
 )
-
-
-def _extract_mol_name(mol: Chem.Mol, idx: int = 0) -> str:
-    """Return a molecule's ``_Name`` property when non-empty, else ``Mol_{idx}``."""
-    prop_name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
-    return prop_name or f"Mol_{idx}"
 
 
 def _is_single_feature_entry(item) -> bool:
@@ -160,13 +156,10 @@ class Pharmacophore:
             for mol in mol_list:
                 feats = [feature.GetFamily() for feature in feature_factory.GetFeaturesForMol(mol)]
                 molecule_feature_frequencies.append(collections.Counter(feats))
-        elif features == "default":
-            for mol in mol_list:
-                feats = self._calc_pharmacophore(mol, require_conformer=False)
-                molecule_feature_frequencies.append(collections.Counter(feat[0] for feat in feats))
         else:
+            custom_feats = None if features == "default" else features
             for mol in mol_list:
-                feats = self._calc_pharmacophore(mol, features, require_conformer=False)
+                feats = self._calc_pharmacophore(mol, custom_feats, require_conformer=False)
                 molecule_feature_frequencies.append(collections.Counter(feat[0] for feat in feats))
 
         # reformat table and rename columns to molecule list
@@ -212,7 +205,7 @@ class Pharmacophore:
         if isinstance(mol, Chem.Mol):
             pharmacophore = self._calc_single_pharm(mol, features)
             self.features_list = pharmacophore
-            self.mol_names = [_extract_mol_name(mol, 0)]
+            self.mol_names = [extract_mol_name(mol, fallback="Mol_0")]
             self._features_is_batch = False
             return pharmacophore
 
@@ -224,7 +217,7 @@ class Pharmacophore:
                     raise TypeError(f"Expected RDKit Chem.Mol at mol[{idx}], got {type(m).__name__}.")
             all_pharmacophores = [self._calc_single_pharm(m, features) for m in mol]
             self.features_list = all_pharmacophores
-            self.mol_names = [_extract_mol_name(m, idx) for idx, m in enumerate(mol)]
+            self.mol_names = [extract_mol_name(m, fallback=f"Mol_{idx}") for idx, m in enumerate(mol)]
             self._features_is_batch = True
             return all_pharmacophores
 
@@ -315,20 +308,7 @@ class Pharmacophore:
                 resolved_names = [f"Mol_{i}" for i in range(len(batches))]
 
         if mol_names is not None:
-            if isinstance(mol_names, str):
-                if len(batches) != 1:
-                    raise ValueError(
-                        f"Expected {len(batches)} molecule names in mol_names, got single string {mol_names!r}."
-                    )
-                resolved_names = [mol_names]
-            elif isinstance(mol_names, (list, tuple)):
-                if len(mol_names) != len(batches):
-                    raise ValueError(
-                        f"Length of mol_names ({len(mol_names)}) must match number of molecules ({len(batches)})."
-                    )
-                resolved_names = ["" if n is None else str(n) for n in mol_names]
-            else:
-                raise TypeError("mol_names must be a string or a sequence of strings.")
+            resolved_names = normalize_mol_names(mol_names, len(batches))
 
         return batches, resolved_names, len(batches) > 1
 
@@ -553,17 +533,14 @@ def _write_single_features_pml(
             family_obj_prefix[fam] = prefix
 
         feature_counts: dict[str, int] = {}
-        coord_groups: dict[tuple[float, float, float], list[int]] = {}
-        for idx, feat in enumerate(feature_list):
-            coord_key = (round(float(feat[2]), 3), round(float(feat[3]), 3), round(float(feat[4]), 3))
-            coord_groups.setdefault(coord_key, []).append(idx)
+        wedges = coincident_feature_wedges(feature_list)
 
         family_single_objects: dict[str, list[str]] = {}
         used_obj_names_lower: set[str] = set()
         group_members: list[str] = []
         split_specs = []
 
-        for idx, feat in enumerate(feature_list):
+        for feat, (_, group_size, phi0, phi1) in zip(feature_list, wedges):
             feature = str(feat[0])
             feature_counts[feature] = feature_counts.get(feature, 0) + 1
             count = feature_counts[feature]
@@ -575,16 +552,10 @@ def _write_single_features_pml(
                 obj_name = f"{family_obj_prefix[feature]}_{count}"
             used_obj_names_lower.add(obj_name.lower())
             group_members.append(obj_name)
-            coord_key = (round(float(pos_x), 3), round(float(pos_y), 3), round(float(pos_z), 3))
-            group = coord_groups[coord_key]
-            if len(group) == 1:
+            if group_size == 1:
                 f.write(f"pseudoatom {obj_name}, pos=[{pos_x}, {pos_y}, {pos_z}]\n")
                 family_single_objects.setdefault(feature, []).append(obj_name)
             else:
-                rank = group.index(idx)
-                k = len(group)
-                phi0 = 2.0 * math.pi * rank / k
-                phi1 = 2.0 * math.pi * (rank + 1) / k
                 rgb = resolved_colors.get(feature, (0.5, 0.5, 0.5))
                 split_specs.append((obj_name, float(pos_x), float(pos_y), float(pos_z), rgb, phi0, phi1))
 

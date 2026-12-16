@@ -32,6 +32,7 @@ from pharmacophore.constants import (
     DEFAULT_HBOND_ACCEPTOR_ANGLE,
     DEFAULT_HBOND_H_DIST,
     DEFAULT_HBOND_HEAVY_ANGLE,
+    DEFAULT_PLI_CUTOFFS,
     FEATURE_COLORS,
     HYDROPHOBIC_RESIDUES,
     INTERACTIVE_COLORS,
@@ -100,6 +101,20 @@ _DETAILED_COLUMNS = _SUMMARY_COLUMNS + [
     "protein_coords",
 ]
 
+_DETECT_CUTOFF_KEYS = (
+    "hbond_dist",
+    "hbond_angle",
+    "hydrophobic_dist",
+    "ionic_dist",
+    "pi_stacking_dist",
+    "pi_face_dist",
+    "pi_face_angle",
+    "pi_edge_angle",
+    "cation_pi_dist",
+    "cation_pi_angle",
+    "metal_dist",
+    "clash_dist",
+)
 _DETECT_DEFAULTS: dict[str, Union[bool, float]] = {
     "include_hbonds": True,
     "include_hydrophobic": True,
@@ -108,17 +123,7 @@ _DETECT_DEFAULTS: dict[str, Union[bool, float]] = {
     "include_metal": True,
     "include_clashes": False,
     "detailed": False,
-    "hbond_dist": 3.5,
-    "hbond_angle": 120.0,
-    "hydrophobic_dist": 4.0,
-    "ionic_dist": 5.0,
-    "pi_stacking_dist": 5.5,
-    "pi_face_dist": 4.4,
-    "pi_face_angle": 30.0,
-    "pi_edge_angle": 60.0,
-    "cation_pi_dist": 6.0,
-    "metal_dist": 2.8,
-    "clash_dist": 2.2,
+    **{k: DEFAULT_PLI_CUTOFFS[k] for k in _DETECT_CUTOFF_KEYS},
 }
 _DETECT_BOOL_KEYS = frozenset(
     {
@@ -211,6 +216,12 @@ class PLI:
                     "full_to_heavy_idx": f2h,
                     "heavy_to_full_idx": h2f,
                     "pocket_residues": pocket_res,
+                    "lig_feats": None,
+                    "detect_cache": {},
+                    "last_detect_key": None,
+                    "last_records": [],
+                    "last_df": None,
+                    "features_list": None,
                 }
             )
 
@@ -234,7 +245,7 @@ class PLI:
         )
 
     def _select_ligand(self, mol: Union[int, str] = 0) -> int:
-        """Bind active single-ligand attributes and reset cached contact state when switching ligands."""
+        """Bind active single-ligand attributes and restore per-ligand cached contact state."""
         idx = self._resolve_ligand_index(mol)
         if idx != self._active_idx:
             entry = self._ligand_entries[idx]
@@ -244,10 +255,10 @@ class PLI:
             self.heavy_to_full_idx = entry["heavy_to_full_idx"]
             self.pocket_residues = entry["pocket_residues"]
             self._active_idx = idx
-            self._interaction_records = []
-            self.interactions_df = None
-            self._detect_cache_key: Optional[tuple] = None
-            self.features_list = None
+            self._interaction_records = entry["last_records"]
+            self.interactions_df = entry["last_df"]
+            self._detect_cache_key: Optional[tuple] = entry["last_detect_key"]
+            self.features_list = entry["features_list"]
         return idx
 
     def _index_receptor_residues(self) -> dict:
@@ -491,17 +502,18 @@ class PLI:
         include_metal: bool = True,
         include_clashes: bool = False,
         detailed: bool = False,
-        hbond_dist: float = 3.5,
-        hbond_angle: float = 120.0,
-        hydrophobic_dist: float = 4.0,
-        ionic_dist: float = 5.0,
-        pi_stacking_dist: float = 5.5,
-        pi_face_dist: float = 4.4,
-        pi_face_angle: float = 30.0,
-        pi_edge_angle: float = 60.0,
-        cation_pi_dist: float = 6.0,
-        metal_dist: float = 2.8,
-        clash_dist: float = 2.2,
+        hbond_dist: float = DEFAULT_PLI_CUTOFFS["hbond_dist"],
+        hbond_angle: float = DEFAULT_PLI_CUTOFFS["hbond_angle"],
+        hydrophobic_dist: float = DEFAULT_PLI_CUTOFFS["hydrophobic_dist"],
+        ionic_dist: float = DEFAULT_PLI_CUTOFFS["ionic_dist"],
+        pi_stacking_dist: float = DEFAULT_PLI_CUTOFFS["pi_stacking_dist"],
+        pi_face_dist: float = DEFAULT_PLI_CUTOFFS["pi_face_dist"],
+        pi_face_angle: float = DEFAULT_PLI_CUTOFFS["pi_face_angle"],
+        pi_edge_angle: float = DEFAULT_PLI_CUTOFFS["pi_edge_angle"],
+        cation_pi_dist: float = DEFAULT_PLI_CUTOFFS["cation_pi_dist"],
+        cation_pi_angle: float = DEFAULT_PLI_CUTOFFS["cation_pi_angle"],
+        metal_dist: float = DEFAULT_PLI_CUTOFFS["metal_dist"],
+        clash_dist: float = DEFAULT_PLI_CUTOFFS["clash_dist"],
     ) -> pd.DataFrame:
         """
         Detect 3D protein–ligand interactions within the extracted binding pocket.
@@ -539,6 +551,9 @@ class PLI:
             Minimum inter-plane angle (degrees) for edge-to-face pi-pi stacking. Defaults to 60.0.
         :param cation_pi_dist: float
             Maximum distance (Å) between a cation and an aromatic ring centroid for cation-pi contacts.
+        :param cation_pi_angle: float
+            Maximum angle (degrees) between the aromatic ring normal and the centroid-to-cation vector.
+            Defaults to 30.0.
         :param metal_dist: float
             Maximum distance (Å) between a metal ion and a coordinating N/O/S/anionic atom. Defaults to 2.8.
         :param clash_dist: float
@@ -548,67 +563,48 @@ class PLI:
         :return: pd.DataFrame
             Detected interactions sorted by chain, residue number, and interaction type.
         """
-        lig_feats = self._classify_ligand_features()
-        rows: list[dict] = []
-        hbond_pairs: set[tuple[tuple, int, int]] = set()
-        metal_pairs: set[tuple[tuple, int, int]] = set()
-        specific_contact_residues: set[tuple] = set()
-
+        entry = self._ligand_entries[self._active_idx]
+        active_types: set[str] = set()
         if include_hbonds:
-            hb_rows, hbond_pairs = self._detect_hbonds(lig_feats, hbond_dist, hbond_angle)
-            rows.extend(hb_rows)
-            specific_contact_residues.update(r["_res_key"] for r in hb_rows)
-
+            active_types.update(("HBDonor", "HBAcceptor"))
         if include_ionic:
-            ionic_rows = self._detect_ionic(lig_feats, ionic_dist)
-            rows.extend(ionic_rows)
-            specific_contact_residues.update(r["_res_key"] for r in ionic_rows)
-
-        if include_metal or include_clashes:
-            metal_rows, metal_pairs = self._detect_metal(lig_feats, metal_dist)
-            if include_metal:
-                rows.extend(metal_rows)
-                specific_contact_residues.update(r["_res_key"] for r in metal_rows)
-
+            active_types.update(("Cationic", "Anionic"))
+        if include_metal:
+            active_types.update(("MetalAcceptor", "MetalDonor"))
         if include_aromatic:
-            arom_rows = self._detect_aromatic(
-                lig_feats,
-                pi_stacking_dist,
-                cation_pi_dist,
-                pi_face_dist=pi_face_dist,
-                pi_face_angle=pi_face_angle,
-                pi_edge_angle=pi_edge_angle,
-            )
-            rows.extend(arom_rows)
-            specific_contact_residues.update(r["_res_key"] for r in arom_rows)
-
+            active_types.update(("PiStacking", "CationPi", "PiCation"))
         if include_hydrophobic:
-            hydro_rows = self._detect_hydrophobic(
-                lig_feats, hydrophobic_dist, specific_contact_residues
-            )
-            rows.extend(hydro_rows)
-
+            active_types.add("Hydrophobic")
         if include_clashes:
-            clash_rows = self._detect_clashes(clash_dist, hbond_pairs, metal_pairs)
-            rows.extend(clash_rows)
+            active_types.add("Clash")
 
-        for row in rows:
-            row.pop("_res_key", None)
+        cutoffs = {
+            **DEFAULT_PLI_CUTOFFS,
+            "hbond_dist": float(hbond_dist),
+            "hbond_angle": float(hbond_angle),
+            "hydrophobic_dist": float(hydrophobic_dist),
+            "ionic_dist": float(ionic_dist),
+            "pi_stacking_dist": float(pi_stacking_dist),
+            "pi_face_dist": float(pi_face_dist),
+            "pi_face_angle": float(pi_face_angle),
+            "pi_edge_angle": float(pi_edge_angle),
+            "cation_pi_dist": float(cation_pi_dist),
+            "cation_pi_angle": float(cation_pi_angle),
+            "metal_dist": float(metal_dist),
+            "clash_dist": float(clash_dist),
+        }
 
-        rows.sort(
-            key=lambda r: (
-                r["chain"],
-                r["residue_number"],
-                r.get("insertion_code", ""),
-                r["interaction_type"],
-            )
+        rows = self._detect_raw_contacts(
+            entry=entry,
+            active_types=active_types,
+            cutoffs=cutoffs,
+            mode="records",
+            exclude_specific_hydro=True,
         )
-        self._interaction_records = rows
 
         columns = _DETAILED_COLUMNS if detailed else _SUMMARY_COLUMNS
         df = pd.DataFrame(rows, columns=columns)
-        self.interactions_df = df
-        self._detect_cache_key = _detect_cache_key_for(
+        cache_key = _detect_cache_key_for(
             include_hbonds=include_hbonds,
             include_hydrophobic=include_hydrophobic,
             include_aromatic=include_aromatic,
@@ -625,17 +621,34 @@ class PLI:
             pi_face_angle=pi_face_angle,
             pi_edge_angle=pi_edge_angle,
             cation_pi_dist=cation_pi_dist,
+            cation_pi_angle=cation_pi_angle,
             metal_dist=metal_dist,
             clash_dist=clash_dist,
         )
+        entry["detect_cache"][cache_key] = (rows, df)
+        entry["last_records"] = rows
+        entry["last_df"] = df
+        entry["last_detect_key"] = cache_key
+        self._interaction_records = rows
+        self.interactions_df = df
+        self._detect_cache_key = cache_key
         return df
 
     def _ensure_detected(self, **detect_kwargs) -> pd.DataFrame:
-        """Run ``_detect(**detect_kwargs)`` only when no matching detection result is cached."""
+        """Return cached detection result for the active ligand, computing only on cache miss."""
         key = _detect_cache_key_for(**detect_kwargs)
-        if self.interactions_df is None or self._detect_cache_key != key:
-            return self._detect(**detect_kwargs)
-        return self.interactions_df
+        entry = self._ligand_entries[self._active_idx]
+        cached = entry["detect_cache"].get(key)
+        if cached is not None:
+            rows, df = cached
+            self._interaction_records = rows
+            self.interactions_df = df
+            self._detect_cache_key = key
+            entry["last_records"] = rows
+            entry["last_df"] = df
+            entry["last_detect_key"] = key
+            return df
+        return self._detect(**detect_kwargs)
 
     def to_df(
         self,
@@ -711,30 +724,12 @@ class PLI:
             req_set = set(req)
             active = [name for name in PROLIG_INTERACTION_ORDER if name in req_set]
 
-        default_cutoffs = {
-            "hbond_dist": 3.5,
-            "hbond_angle": 120.0,
-            "xbond_dist": 3.5,
-            "xbond_donor_angle": 120.0,
-            "xbond_acceptor_angle": 90.0,
-            "hydrophobic_dist": 4.0,
-            "ionic_dist": 5.0,
-            "pi_stacking_dist": 5.5,
-            "pi_face_dist": 4.4,
-            "pi_face_angle": 30.0,
-            "pi_edge_angle": 60.0,
-            "cation_pi_dist": 6.0,
-            "cation_pi_angle": 30.0,
-            "metal_dist": 2.8,
-            "vdw_tolerance": 0.0,
-            "clash_dist": 2.2,
-        }
-        unknown_cutoffs = sorted(set(cutoffs.keys()) - set(default_cutoffs.keys()))
+        unknown_cutoffs = sorted(set(cutoffs.keys()) - set(DEFAULT_PLI_CUTOFFS.keys()))
         if unknown_cutoffs:
             raise ValueError(
-                f"Unknown cutoff argument(s): {unknown_cutoffs}. Supported: {sorted(default_cutoffs.keys())}."
+                f"Unknown cutoff argument(s): {unknown_cutoffs}. Supported: {sorted(DEFAULT_PLI_CUTOFFS.keys())}."
             )
-        resolved_cutoffs = dict(default_cutoffs)
+        resolved_cutoffs = dict(DEFAULT_PLI_CUTOFFS)
         for key, val in cutoffs.items():
             resolved_cutoffs[key] = float(val)
 
@@ -760,23 +755,25 @@ class PLI:
                 desc="Calculating Interactions",
             )
 
+        active_set = set(active)
         for mol_name, entry in ligand_iter:
-            mol_full = entry["ligand"]
             mol_no_h = entry["ligand_no_h"]
-            h2f = entry["heavy_to_full_idx"]
             pocket_res = entry["pocket_residues"]
             smiles = Chem.MolToSmiles(mol_no_h)
             per_mol_meta.append((mol_name, smiles))
             for r in pocket_res:
                 res_meta.setdefault(_residue_key(r), r)
-            hits = self._count_prolig_interactions(
-                mol_full=mol_full,
-                mol_no_h=mol_no_h,
-                heavy_to_full=h2f,
-                pocket_residues=pocket_res,
-                active_interactions=active,
-                count=count,
+            raw_hits = self._detect_raw_contacts(
+                entry=entry,
+                active_types=active_set,
                 cutoffs=resolved_cutoffs,
+                mode="counts",
+                exclude_specific_hydro=False,
+            )
+            hits = (
+                {k: 1 for k, v in raw_hits.items() if v}
+                if not count
+                else {k: len(v) for k, v in raw_hits.items() if v}
             )
             per_mol_hits.append(hits)
             active_pairs.update(k for k, v in hits.items() if v > 0)
@@ -1063,7 +1060,8 @@ class PLI:
 
     def _records_to_pharmacophore(self) -> list:
         """Convert currently cached ``self._interaction_records`` into a pharmacophore feature list."""
-        lig_feats = self._classify_ligand_features()
+        entry = self._ligand_entries[self._active_idx]
+        lig_feats = self._get_ligand_features(entry)
         pos_atoms = set(lig_feats["pos_atoms"])
 
         features_list: list = []
@@ -1125,6 +1123,7 @@ class PLI:
                     ]
                 )
 
+        entry["features_list"] = features_list
         self.features_list = features_list
         return features_list
 
@@ -1241,7 +1240,7 @@ class PLI:
                     verbose=not is_multi,
                 )
         finally:
-            if len(indices) > 1 and prev_idx >= 0:
+            if prev_idx >= 0:
                 self._select_ligand(prev_idx)
 
         if is_multi:
@@ -1363,7 +1362,13 @@ class PLI:
             )
 
             def _render_selected(index: int):
-                return _render_pli_jupyter(_build_payload(index, include_pdb=True), window=win_size)
+                prev_idx = self._active_idx
+                try:
+                    payload = _build_payload(index, include_pdb=True)
+                finally:
+                    if prev_idx >= 0:
+                        self._select_ligand(prev_idx)
+                return _render_pli_jupyter(payload, window=win_size)
 
             widgets.interact(_render_selected, index=dropdown)
             return
@@ -1577,49 +1582,54 @@ class PLI:
         else:
             plot_figsize = DEFAULT_PLI_FIGSIZE
 
-        self._select_ligand(mol)
-        draw_detect_kwargs = {"include_ionic": False, **detect_kwargs}
-        draw_include_ionic = bool(draw_detect_kwargs["include_ionic"])
-        self._ensure_detected(**draw_detect_kwargs)
+        prev_idx = self._active_idx
+        try:
+            self._select_ligand(mol)
+            draw_detect_kwargs = {"include_ionic": False, **detect_kwargs}
+            draw_include_ionic = bool(draw_detect_kwargs["include_ionic"])
+            self._ensure_detected(**draw_detect_kwargs)
 
-        draw_records = [
-            r
-            for r in self._interaction_records
-            if draw_include_ionic or r["interaction_type"] != "Ionic"
-        ]
+            draw_records = [
+                r
+                for r in self._interaction_records
+                if draw_include_ionic or r["interaction_type"] != "Ionic"
+            ]
 
-        if show_chain == "auto":
-            chains = {r["chain"] for r in draw_records if r.get("chain")}
-            include_chain = len(chains) > 1
-        else:
-            include_chain = bool(show_chain)
+            if show_chain == "auto":
+                chains = {r["chain"] for r in draw_records if r.get("chain")}
+                include_chain = len(chains) > 1
+            else:
+                include_chain = bool(show_chain)
 
-        if style_norm == "circles":
-            return self._draw_circle_diagram(
-                draw_records=draw_records,
+            if style_norm == "circles":
+                return self._draw_circle_diagram(
+                    draw_records=draw_records,
+                    include_chain=include_chain,
+                    show_distances=show_distances,
+                    split_hbonds=split_hbonds,
+                    legend=legend,
+                    black_and_white=black_and_white,
+                    color=color,
+                    dpi=dpi_val,
+                    show=show,
+                    savefig=savefig,
+                    figsize=plot_figsize,
+                )
+
+            palette = resolve_color_palette(PLI_COLORS, color)
+            ax_pos, ax_w_in, ax_h_in = _resolve_pli_axes_box(plot_figsize)
+            target_aspect = ax_w_in / ax_h_in
+
+            scene = self._layout_poseview_scene(
                 include_chain=include_chain,
-                show_distances=show_distances,
-                split_hbonds=split_hbonds,
-                legend=legend,
                 black_and_white=black_and_white,
-                color=color,
-                dpi=dpi_val,
-                show=show,
-                savefig=savefig,
-                figsize=plot_figsize,
+                records=draw_records,
+                target_figsize=plot_figsize,
+                target_dpi=dpi_val,
             )
-
-        palette = resolve_color_palette(PLI_COLORS, color)
-        ax_pos, ax_w_in, ax_h_in = _resolve_pli_axes_box(plot_figsize)
-        target_aspect = ax_w_in / ax_h_in
-
-        scene = self._layout_poseview_scene(
-            include_chain=include_chain,
-            black_and_white=black_and_white,
-            records=draw_records,
-            target_figsize=plot_figsize,
-            target_dpi=dpi_val,
-        )
+        finally:
+            if prev_idx >= 0:
+                self._select_ligand(prev_idx)
 
         w, h = scene["canvas_size"]
         bond_px = scene["bond_pixel_length"]
@@ -3175,181 +3185,300 @@ class PLI:
             "hydrophobes": hydrophobes,
         }
 
-    def _detect_hbonds(
-        self,
-        lig_feats: dict,
-        hbond_dist: float,
-        hbond_angle: float,
-    ) -> tuple[list[dict], set[tuple[tuple, int, int]]]:
-        """
-        Detect hydrogen bonds between pocket residues and ligand donors/acceptors.
-        """
-        prot_conf = self.protein.GetConformer()
-        lig_conf_full = self.ligand.GetConformer()
+    def _get_ligand_features(self, entry: dict) -> dict:
+        """Return lazily cached chemical feature typing for a loaded ligand entry."""
+        feats = entry.get("lig_feats")
+        if feats is None:
+            feats = self._classify_ligand_features(
+                entry["ligand"],
+                entry["ligand_no_h"],
+                entry["heavy_to_full_idx"],
+            )
+            entry["lig_feats"] = feats
+        return feats
 
-        prot_donors = []
-        prot_acceptors = []
-        for res in self.pocket_residues:
+    def _detect_raw_contacts(
+        self,
+        entry: dict,
+        active_types: set[str],
+        cutoffs: dict[str, float],
+        *,
+        mode: str = "records",
+        exclude_specific_hydro: bool = True,
+    ) -> Union[list[dict], dict[tuple[str, tuple], set]]:
+        """
+        Unified stateless 3D protein–ligand contact detector powering both visualization records
+        (``mode='records'``) and interaction-table counts (``mode='counts'``).
+        """
+        if mode not in ("records", "counts"):
+            raise ValueError(f"Invalid mode={mode!r}. Expected 'records' or 'counts'.")
+
+        pocket_residues = entry["pocket_residues"]
+        if not pocket_residues or not active_types:
+            return [] if mode == "records" else {}
+
+        ctx = _ScanContext(
+            pocket_residues=pocket_residues,
+            prot_conf=self.protein.GetConformer(),
+            mol_full=entry["ligand"],
+            mol_no_h=entry["ligand_no_h"],
+            lig_feats=self._get_ligand_features(entry),
+            active_types=active_types,
+            cutoffs=cutoffs,
+            mode=mode,
+        )
+        rows: list[dict] = []
+        specific_contact_residues: set[tuple] = set()
+        hbond_pairs: set[tuple[tuple, int, int]] = set()
+        metal_pairs: set[tuple[tuple, int, int]] = set()
+
+        def _collect(batch: list[dict], *, mark_specific: bool = True) -> None:
+            if mode == "records" and batch:
+                rows.extend(batch)
+                if mark_specific:
+                    specific_contact_residues.update(r["_res_key"] for r in batch)
+
+        if active_types & {"HBDonor", "HBAcceptor", "XBDonor", "XBAcceptor", "Clash"}:
+            prot_donors, prot_acceptors, prot_halogens = self._collect_protein_hbond_xbond_atoms(
+                ctx, need_prot_halogens="XBAcceptor" in active_types
+            )
+            if active_types & {"HBDonor", "HBAcceptor", "Clash"}:
+                hb_rows, hbond_pairs = self._scan_hbonds(ctx, prot_donors, prot_acceptors)
+                _collect(hb_rows)
+            if active_types & {"XBDonor", "XBAcceptor"}:
+                self._scan_xbonds(ctx, prot_acceptors, prot_halogens)
+
+        if active_types & {"Cationic", "Anionic"}:
+            _collect(self._scan_ionic(ctx))
+
+        if active_types & {"MetalAcceptor", "MetalDonor", "Clash"}:
+            metal_rows, metal_pairs = self._scan_metal(ctx)
+            _collect(metal_rows)
+
+        if active_types & {"PiStacking", "FaceToFace", "EdgeToFace", "CationPi", "PiCation"}:
+            _collect(self._scan_aromatic(ctx))
+
+        if "Hydrophobic" in active_types and ctx.lig_feats["hydrophobes"]:
+            _collect(
+                self._scan_hydrophobic(
+                    ctx, specific_contact_residues, exclude_specific_hydro=exclude_specific_hydro
+                ),
+                mark_specific=False,
+            )
+
+        if "VdWContact" in active_types and len(ctx.lig_heavy_pos) > 0:
+            self._scan_vdw(ctx)
+
+        if "Clash" in active_types and len(ctx.lig_heavy_pos) > 0:
+            _collect(self._scan_clashes(ctx, hbond_pairs, metal_pairs), mark_specific=False)
+
+        if mode == "counts":
+            return ctx.hits
+
+        for row in rows:
+            row.pop("_res_key", None)
+        rows.sort(
+            key=lambda r: (
+                r["chain"],
+                r["residue_number"],
+                r.get("insertion_code", ""),
+                r["interaction_type"],
+            )
+        )
+        return rows
+
+    def _collect_protein_hbond_xbond_atoms(
+        self, ctx: "_ScanContext", *, need_prot_halogens: bool
+    ) -> tuple[list[tuple], list[tuple], list[tuple]]:
+        """Collect protein H-bond donors/acceptors and optional halogen donors in one pocket scan."""
+        prot_donors: list[tuple] = []
+        prot_acceptors: list[tuple] = []
+        prot_halogens: list[tuple] = []
+        for res in ctx.pocket_residues:
             res_key = _residue_key(res)
             for p_idx in res["heavy_atom_indices"]:
                 p_atom = self.protein.GetAtomWithIdx(p_idx)
-                if p_atom.GetAtomicNum() not in (7, 8, 16):
-                    continue
-                info = p_atom.GetPDBResidueInfo()
-                atom_name = info.GetName().strip().upper()
-                can_don, can_acc, is_bb = _protein_hbond_role(
-                    res["residue_name"], res["pdb_residue_name"], atom_name, p_atom
-                )
-                p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                if can_don:
-                    prot_donors.append((res, res_key, p_idx, atom_name, is_bb, p_atom, p_pos))
-                if can_acc:
-                    prot_acceptors.append((res, res_key, p_idx, atom_name, is_bb, p_atom, p_pos))
+                anum = p_atom.GetAtomicNum()
+                if anum in (7, 8, 16):
+                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
+                    can_don, can_acc, is_bb = _protein_hbond_role(
+                        res["residue_name"], res["pdb_residue_name"], atom_name, p_atom
+                    )
+                    if can_don or can_acc:
+                        p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                        item = (res, res_key, p_idx, atom_name, is_bb, p_atom, p_pos)
+                        if can_don:
+                            prot_donors.append(item)
+                        if can_acc:
+                            prot_acceptors.append(item)
+                elif need_prot_halogens and anum in (17, 35, 53):
+                    c_nbrs = [nb for nb in p_atom.GetNeighbors() if nb.GetAtomicNum() == 6]
+                    if c_nbrs:
+                        p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                        c_pos = np.array(ctx.prot_conf.GetAtomPosition(c_nbrs[0].GetIdx()), dtype=float)
+                        prot_halogens.append((res_key, p_idx, p_pos, c_pos))
+        return prot_donors, prot_acceptors, prot_halogens
+
+    def _scan_hbonds(
+        self, ctx: "_ScanContext", prot_donors: list[tuple], prot_acceptors: list[tuple]
+    ) -> tuple[list[dict], set[tuple[tuple, int, int]]]:
+        """Scan hydrogen bonds and collect exact (res_key, p_idx, lig_h_idx) pairs for clash exemption."""
+        hbond_dist = ctx.cutoffs["hbond_dist"]
+        hbond_angle = ctx.cutoffs["hbond_angle"]
+        max_h_dist = max(DEFAULT_HBOND_H_DIST, hbond_dist - 0.5)
+        want_donor = "HBDonor" in ctx.active_types
+        want_acceptor = "HBAcceptor" in ctx.active_types
+        want_clash = "Clash" in ctx.active_types
 
         best: dict[tuple[tuple, str, int], dict] = {}
         hbond_pairs: set[tuple[tuple, int, int]] = set()
-        max_h_dist = max(DEFAULT_HBOND_H_DIST, hbond_dist - 0.5)
 
-        # Ligand Donor -> Protein Acceptor
-        for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
-            d_atom = self.ligand.GetAtomWithIdx(lig_f_idx)
-            d_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
-            for res, res_key, p_idx, atom_name, is_bb, a_atom, a_pos in prot_acceptors:
-                dist = float(np.linalg.norm(d_pos - a_pos))
-                if not (2.0 <= dist <= hbond_dist):
-                    continue
-                ok, ang = _eval_hbond_geometry(
-                    d_atom,
-                    d_pos,
-                    a_pos,
-                    lig_conf_full,
-                    hbond_angle,
-                    DEFAULT_HBOND_HEAVY_ANGLE,
-                    acceptor_atom=a_atom,
-                    acceptor_conf=prot_conf,
-                    max_h_dist=max_h_dist,
-                )
-                if not ok:
-                    continue
-                hbond_pairs.add((res_key, p_idx, lig_h_idx))
-                key = (res_key, "HBond_Donor", lig_h_idx)
-                if key not in best or dist < best[key]["distance"]:
-                    best[key] = _make_row(
-                        res, res_key, is_bb, "HBond_Donor", (lig_h_idx,),
-                        atom_name, dist, ang, d_pos, a_pos,
+        if want_donor or want_clash:
+            for lig_h_idx, lig_f_idx, _ in ctx.lig_feats["donors"]:
+                d_atom = ctx.mol_full.GetAtomWithIdx(lig_f_idx)
+                d_pos = np.array(ctx.lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
+                for res, res_key, p_idx, atom_name, is_bb, a_atom, a_pos in prot_acceptors:
+                    dist = float(np.linalg.norm(d_pos - a_pos))
+                    if not (2.0 <= dist <= hbond_dist):
+                        continue
+                    ok, ang = _eval_hbond_geometry(
+                        d_atom, d_pos, a_pos, ctx.lig_conf_full, hbond_angle, DEFAULT_HBOND_HEAVY_ANGLE,
+                        acceptor_atom=a_atom, acceptor_conf=ctx.prot_conf, max_h_dist=max_h_dist,
                     )
+                    if not ok:
+                        continue
+                    hbond_pairs.add((res_key, p_idx, lig_h_idx))
+                    if want_donor:
+                        ctx.record(
+                            best, (res_key, "HBond_Donor", lig_h_idx), "HBDonor",
+                            res, res_key, is_bb, "HBond_Donor", (lig_h_idx,), lig_h_idx,
+                            atom_name, dist, ang, d_pos, a_pos,
+                        )
 
-        # Protein Donor -> Ligand Acceptor
-        for res, res_key, p_idx, atom_name, is_bb, d_atom, d_pos in prot_donors:
-            for lig_h_idx, lig_f_idx in lig_feats["acceptors"]:
-                a_atom = self.ligand.GetAtomWithIdx(lig_f_idx)
-                a_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
-                dist = float(np.linalg.norm(d_pos - a_pos))
-                if not (2.0 <= dist <= hbond_dist):
-                    continue
-                ok, ang = _eval_hbond_geometry(
-                    d_atom,
-                    d_pos,
-                    a_pos,
-                    prot_conf,
-                    hbond_angle,
-                    DEFAULT_HBOND_HEAVY_ANGLE,
-                    acceptor_atom=a_atom,
-                    acceptor_conf=lig_conf_full,
-                    max_h_dist=max_h_dist,
-                )
-                if not ok:
-                    continue
-                hbond_pairs.add((res_key, p_idx, lig_h_idx))
-                key = (res_key, "HBond_Acceptor", lig_h_idx)
-                if key not in best or dist < best[key]["distance"]:
-                    best[key] = _make_row(
-                        res, res_key, is_bb, "HBond_Acceptor", (lig_h_idx,),
-                        atom_name, dist, ang, a_pos, d_pos,
+        if want_acceptor or want_clash:
+            for res, res_key, p_idx, atom_name, is_bb, d_atom, d_pos in prot_donors:
+                for lig_h_idx, lig_f_idx in ctx.lig_feats["acceptors"]:
+                    a_atom = ctx.mol_full.GetAtomWithIdx(lig_f_idx)
+                    a_pos = np.array(ctx.lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
+                    dist = float(np.linalg.norm(d_pos - a_pos))
+                    if not (2.0 <= dist <= hbond_dist):
+                        continue
+                    ok, ang = _eval_hbond_geometry(
+                        d_atom, d_pos, a_pos, ctx.prot_conf, hbond_angle, DEFAULT_HBOND_HEAVY_ANGLE,
+                        acceptor_atom=a_atom, acceptor_conf=ctx.lig_conf_full, max_h_dist=max_h_dist,
                     )
+                    if not ok:
+                        continue
+                    hbond_pairs.add((res_key, p_idx, lig_h_idx))
+                    if want_acceptor:
+                        ctx.record(
+                            best, (res_key, "HBond_Acceptor", lig_h_idx), "HBAcceptor",
+                            res, res_key, is_bb, "HBond_Acceptor", (lig_h_idx,), lig_h_idx,
+                            atom_name, dist, ang, a_pos, d_pos,
+                        )
 
-        rows = list(best.values())
-        return rows, hbond_pairs
+        return list(best.values()), hbond_pairs
 
-    def _detect_ionic(
-        self,
-        lig_feats: dict,
-        ionic_dist: float,
-    ) -> list[dict]:
-        """
-        Detect salt bridges / ionic interactions between oppositely charged ligand and protein atoms.
-        """
-        prot_conf = self.protein.GetConformer()
-        lig_conf = self.ligand_no_h.GetConformer()
+    def _scan_xbonds(
+        self, ctx: "_ScanContext", prot_acceptors: list[tuple], prot_halogens: list[tuple]
+    ) -> None:
+        """Scan halogen bonds (XBDonor / XBAcceptor) into interaction count hits."""
+        xbond_dist = ctx.cutoffs["xbond_dist"]
+        min_don = ctx.cutoffs["xbond_donor_angle"]
+        min_acc = ctx.cutoffs["xbond_acceptor_angle"]
+
+        if "XBDonor" in ctx.active_types:
+            for x_idx, c_idx in ctx.lig_feats["halogen_donors"]:
+                x_pos, c_pos = ctx.lig_heavy_pos[x_idx], ctx.lig_heavy_pos[c_idx]
+                for _, res_key, _, _, _, a_atom, a_pos in prot_acceptors:
+                    dist = float(np.linalg.norm(x_pos - a_pos))
+                    if 2.0 <= dist <= xbond_dist and _eval_xbond_geometry(
+                        c_pos, x_pos, a_pos, a_atom, ctx.prot_conf, min_don, min_acc
+                    ):
+                        ctx.hits.setdefault(("XBDonor", res_key), set()).add(x_idx)
+
+        if "XBAcceptor" in ctx.active_types and prot_halogens:
+            for res_key, _, x_pos, c_pos in prot_halogens:
+                for lig_h_idx, _ in ctx.lig_feats["acceptors"]:
+                    a_atom = ctx.mol_no_h.GetAtomWithIdx(lig_h_idx)
+                    a_pos = ctx.lig_heavy_pos[lig_h_idx]
+                    dist = float(np.linalg.norm(x_pos - a_pos))
+                    if 2.0 <= dist <= xbond_dist and _eval_xbond_geometry(
+                        c_pos, x_pos, a_pos, a_atom, ctx.lig_conf_heavy, min_don, min_acc
+                    ):
+                        ctx.hits.setdefault(("XBAcceptor", res_key), set()).add(lig_h_idx)
+
+    def _scan_ionic(self, ctx: "_ScanContext") -> list[dict]:
+        """Scan electrostatic salt bridges / ionic interactions (Cationic / Anionic / Ionic)."""
+        ionic_dist = ctx.cutoffs["ionic_dist"]
+        want_anionic = "Anionic" in ctx.active_types
+        want_cationic = "Cationic" in ctx.active_types
         best: dict[tuple[tuple, int], dict] = {}
 
-        for res in self.pocket_residues:
-            res_key = _residue_key(res)
+        for res in ctx.pocket_residues:
             pos_names, neg_names = _protein_pos_neg_atom_names(res)
             if not pos_names and not neg_names:
                 continue
-
+            res_key = _residue_key(res)
             for p_idx in res["heavy_atom_indices"]:
-                p_atom = self.protein.GetAtomWithIdx(p_idx)
-                atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-
-                target_lig_atoms: list[int] = []
-                if atom_name in pos_names:
-                    target_lig_atoms = lig_feats["neg_atoms"]
-                elif atom_name in neg_names:
-                    target_lig_atoms = lig_feats["pos_atoms"]
-
-                for l_idx in target_lig_atoms:
-                    l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
-                    dist = float(np.linalg.norm(p_pos - l_pos))
-                    if dist <= ionic_dist:
-                        key = (res_key, l_idx)
-                        if key not in best or dist < best[key]["distance"]:
-                            best[key] = _make_row(
-                                res, res_key, False, "Ionic", (l_idx,),
+                atom_name = self.protein.GetAtomWithIdx(p_idx).GetPDBResidueInfo().GetName().strip().upper()
+                if want_anionic and atom_name in pos_names:
+                    p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in ctx.lig_feats["neg_atoms"]:
+                        l_pos = ctx.lig_heavy_pos[l_idx]
+                        dist = float(np.linalg.norm(p_pos - l_pos))
+                        if dist <= ionic_dist:
+                            ctx.record(
+                                best, (res_key, l_idx), "Anionic",
+                                res, res_key, False, "Ionic", (l_idx,), l_idx,
+                                atom_name, dist, None, l_pos, p_pos,
+                            )
+                if want_cationic and atom_name in neg_names:
+                    p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in ctx.lig_feats["pos_atoms"]:
+                        l_pos = ctx.lig_heavy_pos[l_idx]
+                        dist = float(np.linalg.norm(p_pos - l_pos))
+                        if dist <= ionic_dist:
+                            ctx.record(
+                                best, (res_key, l_idx), "Cationic",
+                                res, res_key, False, "Ionic", (l_idx,), l_idx,
                                 atom_name, dist, None, l_pos, p_pos,
                             )
 
         return list(best.values())
 
-    def _detect_metal(
-        self,
-        lig_feats: dict,
-        metal_dist: float,
-    ) -> tuple[list[dict], set[tuple[tuple, int, int]]]:
-        """
-        Detect metal coordination bonds between protein metal ions and ligand coordinating atoms
-        (or ligand metal atoms and protein N/O/S donors/acceptors) within ``metal_dist`` Å.
-        """
-        prot_conf = self.protein.GetConformer()
-        lig_conf = self.ligand_no_h.GetConformer()
+    def _scan_metal(self, ctx: "_ScanContext") -> tuple[list[dict], set[tuple[tuple, int, int]]]:
+        """Scan metal coordination bonds and collect exact pairs for clash exemption."""
+        metal_dist = ctx.cutoffs["metal_dist"]
+        want_acc = "MetalAcceptor" in ctx.active_types
+        want_don = "MetalDonor" in ctx.active_types
+        want_clash = "Clash" in ctx.active_types
+
         best: dict[tuple[tuple, int], dict] = {}
         metal_pairs: set[tuple[tuple, int, int]] = set()
 
-        if lig_feats["metal_acceptors"]:
-            for res in self.pocket_residues:
+        if (want_acc or want_clash) and ctx.lig_feats["metal_acceptors"]:
+            for res in ctx.pocket_residues:
                 if not res["is_metal"]:
                     continue
                 res_key = _residue_key(res)
                 for p_idx in res["heavy_atom_indices"]:
-                    p_atom = self.protein.GetAtomWithIdx(p_idx)
-                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_idx in lig_feats["metal_acceptors"]:
-                        l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
+                    atom_name = self.protein.GetAtomWithIdx(p_idx).GetPDBResidueInfo().GetName().strip().upper()
+                    p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in ctx.lig_feats["metal_acceptors"]:
+                        l_pos = ctx.lig_heavy_pos[l_idx]
                         dist = float(np.linalg.norm(p_pos - l_pos))
                         if dist <= metal_dist:
                             metal_pairs.add((res_key, p_idx, l_idx))
-                            key = (res_key, l_idx)
-                            if key not in best or dist < best[key]["distance"]:
-                                best[key] = _make_row(
-                                    res, res_key, False, "Metal", (l_idx,),
+                            if want_acc:
+                                ctx.record(
+                                    best, (res_key, l_idx), "MetalAcceptor",
+                                    res, res_key, False, "Metal", (l_idx,), l_idx,
                                     atom_name, dist, None, l_pos, p_pos,
                                 )
 
-        if lig_feats["metal_atoms"]:
-            for res in self.pocket_residues:
+        if (want_don or want_clash) and ctx.lig_feats["metal_atoms"]:
+            for res in ctx.pocket_residues:
                 if res["is_metal"] or res["is_water"]:
                     continue
                 res_key = _residue_key(res)
@@ -3359,94 +3488,93 @@ class PLI:
                         continue
                     atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
                     is_bb = atom_name in BACKBONE_ATOMS
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_idx in lig_feats["metal_atoms"]:
-                        l_pos = np.array(lig_conf.GetAtomPosition(l_idx), dtype=float)
+                    p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_idx in ctx.lig_feats["metal_atoms"]:
+                        l_pos = ctx.lig_heavy_pos[l_idx]
                         dist = float(np.linalg.norm(p_pos - l_pos))
                         if dist <= metal_dist:
                             metal_pairs.add((res_key, p_idx, l_idx))
-                            key = (res_key, l_idx)
-                            if key not in best or dist < best[key]["distance"]:
-                                best[key] = _make_row(
-                                    res, res_key, is_bb, "Metal", (l_idx,),
+                            if want_don:
+                                ctx.record(
+                                    best, (res_key, l_idx), "MetalDonor",
+                                    res, res_key, is_bb, "Metal", (l_idx,), l_idx,
                                     atom_name, dist, None, l_pos, p_pos,
                                 )
 
         return list(best.values()), metal_pairs
 
-    def _detect_aromatic(
-        self,
-        lig_feats: dict,
-        pi_stacking_dist: float,
-        cation_pi_dist: float,
-        pi_face_dist: float = 4.4,
-        pi_face_angle: float = 30.0,
-        pi_edge_angle: float = 60.0,
-        cation_pi_angle: float = 30.0,
-    ) -> list[dict]:
-        """
-        Detect aromatic pi-pi stacking and cation-pi interactions.
-        """
-        prot_conf = self.protein.GetConformer()
-        lig_conf = self.ligand_no_h.GetConformer()
+    def _scan_aromatic(self, ctx: "_ScanContext") -> list[dict]:
+        """Scan aromatic pi-pi stacking and cation-pi / pi-cation interactions."""
+        want_pi = bool(ctx.active_types & {"PiStacking", "FaceToFace", "EdgeToFace"})
+        want_cat_pi = "CationPi" in ctx.active_types
+        want_pi_cat = "PiCation" in ctx.active_types
+        c = ctx.cutoffs
 
         best_pi: dict[tuple[tuple, tuple[int, ...]], dict] = {}
         best_cat: dict[tuple[tuple, tuple[int, ...]], dict] = {}
 
-        for res in self.pocket_residues:
-            res_key = _residue_key(res)
-            canon = res["residue_name"]
+        if want_pi or want_cat_pi:
+            for res in ctx.pocket_residues:
+                if res["residue_name"] not in PROTEIN_AROMATIC_RESIDUES:
+                    continue
+                res_key = _residue_key(res)
+                for _, p_cent, p_norm in self._extract_protein_aromatic_rings(res):
+                    if want_pi:
+                        for l_ring, l_cent, l_norm in ctx.lig_feats["arom_rings"]:
+                            is_f2f, is_e2f, dist, theta = _eval_pi_stacking_geometry(
+                                p_cent, p_norm, l_cent, l_norm,
+                                c["pi_stacking_dist"], c["pi_face_dist"],
+                                c["pi_face_angle"], c["pi_edge_angle"],
+                            )
+                            if is_f2f or is_e2f:
+                                if ctx.mode == "counts":
+                                    if "PiStacking" in ctx.active_types:
+                                        ctx.hits.setdefault(("PiStacking", res_key), set()).add(l_ring)
+                                    if is_f2f and "FaceToFace" in ctx.active_types:
+                                        ctx.hits.setdefault(("FaceToFace", res_key), set()).add(l_ring)
+                                    if is_e2f and "EdgeToFace" in ctx.active_types:
+                                        ctx.hits.setdefault(("EdgeToFace", res_key), set()).add(l_ring)
+                                else:
+                                    key = (res_key, l_ring)
+                                    if key not in best_pi or dist < best_pi[key]["distance"]:
+                                        best_pi[key] = _make_row(
+                                            res, res_key, False, "Pi_Stacking", l_ring,
+                                            "RING", dist, theta, l_cent, p_cent,
+                                        )
 
-            # Protein aromatic rings -> Ligand aromatic rings (Pi_Stacking) and Ligand cations (Cation_Pi)
-            if canon in PROTEIN_AROMATIC_RESIDUES:
-                prot_rings = self._extract_protein_aromatic_rings(res)
-                for _, p_cent, p_norm in prot_rings:
-                    for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
-                        is_f2f, is_e2f, dist, theta = _eval_pi_stacking_geometry(
-                            p_cent,
-                            p_norm,
-                            l_cent,
-                            l_norm,
-                            pi_stacking_dist,
-                            pi_face_dist,
-                            pi_face_angle,
-                            pi_edge_angle,
-                        )
-                        if is_f2f or is_e2f:
-                            key = (res_key, l_ring)
-                            if key not in best_pi or dist < best_pi[key]["distance"]:
-                                best_pi[key] = _make_row(
-                                    res, res_key, False, "Pi_Stacking", l_ring,
-                                    "RING", dist, theta, l_cent, p_cent,
-                                )
+                    if want_cat_pi:
+                        for l_pos_idx in ctx.lig_feats["pos_atoms"]:
+                            l_pos = ctx.lig_heavy_pos[l_pos_idx]
+                            dist = float(np.linalg.norm(p_cent - l_pos))
+                            if dist <= c["cation_pi_dist"]:
+                                ang = _cation_pi_angle(l_pos, p_cent, p_norm)
+                                if ang <= c["cation_pi_angle"]:
+                                    ctx.record(
+                                        best_cat, (res_key, (l_pos_idx,)), "CationPi",
+                                        res, res_key, False, "Cation_Pi", (l_pos_idx,), l_pos_idx,
+                                        "RING", dist, ang, l_pos, p_cent,
+                                    )
 
-                    for l_pos_idx in lig_feats["pos_atoms"]:
-                        l_pos = np.array(lig_conf.GetAtomPosition(l_pos_idx), dtype=float)
-                        dist = float(np.linalg.norm(p_cent - l_pos))
-                        if dist <= cation_pi_dist and _cation_pi_angle(l_pos, p_cent, p_norm) <= cation_pi_angle:
-                            key = (res_key, (l_pos_idx,))
-                            if key not in best_cat or dist < best_cat[key]["distance"]:
-                                best_cat[key] = _make_row(
-                                    res, res_key, False, "Cation_Pi", (l_pos_idx,),
-                                    "RING", dist, None, l_pos, p_cent,
-                                )
-
-            # Protein cations (LYS NZ / ARG CZ / HIP ND1,NE2) -> Ligand aromatic rings (Cation_Pi)
-            cation_names = _protein_pi_cation_names(res)
-            if cation_names and lig_feats["arom_rings"]:
+        if want_pi_cat and ctx.lig_feats["arom_rings"]:
+            for res in ctx.pocket_residues:
+                cation_names = _protein_pi_cation_names(res)
+                if not cation_names:
+                    continue
+                res_key = _residue_key(res)
                 for p_idx in res["heavy_atom_indices"]:
                     atom_name = self.protein.GetAtomWithIdx(p_idx).GetPDBResidueInfo().GetName().strip().upper()
                     if atom_name not in cation_names:
                         continue
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
+                    p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                    for l_ring, l_cent, l_norm in ctx.lig_feats["arom_rings"]:
                         dist = float(np.linalg.norm(p_pos - l_cent))
-                        if dist <= cation_pi_dist and _cation_pi_angle(p_pos, l_cent, l_norm) <= cation_pi_angle:
-                            key = (res_key, l_ring)
-                            if key not in best_cat or dist < best_cat[key]["distance"]:
-                                best_cat[key] = _make_row(
-                                    res, res_key, False, "Cation_Pi", l_ring,
-                                    atom_name, dist, None, l_cent, p_pos,
+                        if dist <= c["cation_pi_dist"]:
+                            ang = _cation_pi_angle(p_pos, l_cent, l_norm)
+                            if ang <= c["cation_pi_angle"]:
+                                ctx.record(
+                                    best_cat, (res_key, l_ring), "PiCation",
+                                    res, res_key, False, "Cation_Pi", l_ring, l_ring,
+                                    atom_name, dist, ang, l_cent, p_pos,
                                 )
 
         return list(best_pi.values()) + list(best_cat.values())
@@ -3485,29 +3613,28 @@ class PLI:
 
         return rings
 
-    def _detect_hydrophobic(
+    def _scan_hydrophobic(
         self,
-        lig_feats: dict,
-        hydrophobic_dist: float,
+        ctx: "_ScanContext",
         specific_contact_residues: set[tuple],
+        *,
+        exclude_specific_hydro: bool,
     ) -> list[dict]:
         """
-        Detect hydrophobic contacts grouped into one row per contacting hydrophobic residue.
+        Scan hydrophobic contacts using canonical ``_is_protein_hydrophobic_atom()`` typing.
+        In visualization mode (``mode='records'`` + ``exclude_specific_hydro=True``), restricts
+        to ``HYDROPHOBIC_RESIDUES`` without specific polar/aromatic contacts for clean 2D layout.
         """
-        if not lig_feats["hydrophobes"]:
-            return []
-
-        prot_conf = self.protein.GetConformer()
-        lig_conf = self.ligand_no_h.GetConformer()
-        lig_positions = lig_conf.GetPositions()
-        lig_hyd_indices = sorted(lig_feats["hydrophobes"])
-
+        hydrophobic_dist = ctx.cutoffs["hydrophobic_dist"]
+        lig_hyd_indices = sorted(ctx.lig_feats["hydrophobes"])
+        apply_viz_filter = ctx.mode == "records" and exclude_specific_hydro
         rows: list[dict] = []
-        for res in self.pocket_residues:
+
+        for res in ctx.pocket_residues:
             res_key = _residue_key(res)
-            if res["residue_name"] not in HYDROPHOBIC_RESIDUES:
-                continue
-            if res_key in specific_contact_residues:
+            if apply_viz_filter and (
+                res["residue_name"] not in HYDROPHOBIC_RESIDUES or res_key in specific_contact_residues
+            ):
                 continue
 
             hit_lig_indices: set[int] = set()
@@ -3518,22 +3645,24 @@ class PLI:
             for p_idx in res["heavy_atom_indices"]:
                 p_atom = self.protein.GetAtomWithIdx(p_idx)
                 atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                if atom_name in BACKBONE_ATOMS or p_atom.GetSymbol() not in ("C", "S"):
+                if not _is_protein_hydrophobic_atom(res, atom_name, p_atom):
                     continue
-                p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-
+                p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
                 for l_idx in lig_hyd_indices:
-                    dist = float(np.linalg.norm(p_pos - lig_positions[l_idx]))
+                    dist = float(np.linalg.norm(p_pos - ctx.lig_heavy_pos[l_idx]))
                     if 2.0 <= dist <= hydrophobic_dist:
-                        hit_lig_indices.add(l_idx)
-                        if dist < min_dist:
-                            min_dist = dist
-                            min_prot_name = atom_name
-                            min_prot_pos = p_pos
+                        if ctx.mode == "counts":
+                            ctx.hits.setdefault(("Hydrophobic", res_key), set()).add(l_idx)
+                        else:
+                            hit_lig_indices.add(l_idx)
+                            if dist < min_dist:
+                                min_dist = dist
+                                min_prot_name = atom_name
+                                min_prot_pos = p_pos
 
-            if hit_lig_indices and min_prot_pos is not None:
+            if ctx.mode == "records" and hit_lig_indices and min_prot_pos is not None:
                 sorted_lig = tuple(sorted(hit_lig_indices))
-                lig_centroid = lig_positions[list(sorted_lig)].mean(axis=0)
+                lig_centroid = ctx.lig_heavy_pos[list(sorted_lig)].mean(axis=0)
                 rows.append(
                     _make_row(
                         res, res_key, False, "Hydrophobic", sorted_lig,
@@ -3543,333 +3672,126 @@ class PLI:
 
         return rows
 
-    def _detect_clashes(
-        self,
-        clash_dist: float,
-        hbond_pairs: set[tuple[tuple, int, int]],
-        metal_pairs: Optional[set[tuple[tuple, int, int]]] = None,
-    ) -> list[dict]:
-        """
-        Detect non-H-bonding, non-metal-coordinating heavy-atom steric clashes below clash_dist Å.
-        """
-        prot_conf = self.protein.GetConformer()
-        lig_positions = self.ligand_no_h.GetConformer().GetPositions()
-        best: dict[tuple[tuple, int], dict] = {}
-        excluded_metal = metal_pairs or set()
+    def _scan_vdw(self, ctx: "_ScanContext") -> None:
+        """Scan van der Waals heavy-atom contacts into interaction count hits."""
+        pt = Chem.GetPeriodicTable()
+        lig_rvdw = np.array([pt.GetRvdw(a.GetAtomicNum()) for a in ctx.mol_no_h.GetAtoms()], dtype=float)
+        tol = ctx.cutoffs["vdw_tolerance"]
+        for res in ctx.pocket_residues:
+            res_key = _residue_key(res)
+            for p_idx in res["heavy_atom_indices"]:
+                p_atom = self.protein.GetAtomWithIdx(p_idx)
+                p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                p_r = pt.GetRvdw(p_atom.GetAtomicNum())
+                dists = np.linalg.norm(ctx.lig_heavy_pos - p_pos, axis=1)
+                for l_idx in np.where(dists <= lig_rvdw + p_r + tol)[0]:
+                    ctx.hits.setdefault(("VdWContact", res_key), set()).add(int(l_idx))
 
-        for res in self.pocket_residues:
+    def _scan_clashes(
+        self,
+        ctx: "_ScanContext",
+        hbond_pairs: set[tuple[tuple, int, int]],
+        metal_pairs: set[tuple[tuple, int, int]],
+    ) -> list[dict]:
+        """Scan non-H-bonding, non-metal-coordinating heavy-atom steric clashes below ``clash_dist`` Å."""
+        clash_cutoff = ctx.cutoffs["clash_dist"]
+        best: dict[tuple[tuple, int], dict] = {}
+
+        for res in ctx.pocket_residues:
             if res["is_water"]:
                 continue
             res_key = _residue_key(res)
             for p_idx in res["heavy_atom_indices"]:
-                p_atom = self.protein.GetAtomWithIdx(p_idx)
-                atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                is_bb = atom_name in BACKBONE_ATOMS
-                p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-
-                for l_idx in range(len(lig_positions)):
+                p_pos = np.array(ctx.prot_conf.GetAtomPosition(p_idx), dtype=float)
+                dists = np.linalg.norm(ctx.lig_heavy_pos - p_pos, axis=1)
+                hit_indices = np.where(dists < clash_cutoff)[0]
+                if len(hit_indices) == 0:
+                    continue
+                atom_name = ""
+                is_bb = False
+                if ctx.mode == "records":
+                    p_atom = self.protein.GetAtomWithIdx(p_idx)
+                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
+                    is_bb = atom_name in BACKBONE_ATOMS
+                for l_idx_np in hit_indices:
+                    l_idx = int(l_idx_np)
                     pair = (res_key, p_idx, l_idx)
-                    if pair in hbond_pairs or pair in excluded_metal:
+                    if pair in hbond_pairs or pair in metal_pairs:
                         continue
-                    dist = float(np.linalg.norm(p_pos - lig_positions[l_idx]))
-                    if dist < clash_dist:
-                        key = (res_key, l_idx)
-                        if key not in best or dist < best[key]["distance"]:
-                            best[key] = _make_row(
-                                res, res_key, is_bb, "Clash", (l_idx,),
-                                atom_name, dist, None, lig_positions[l_idx], p_pos,
-                            )
+                    ctx.record(
+                        best, (res_key, l_idx), "Clash",
+                        res, res_key, is_bb, "Clash", (l_idx,), l_idx,
+                        atom_name, float(dists[l_idx]), None, ctx.lig_heavy_pos[l_idx], p_pos,
+                    )
 
         return list(best.values())
 
-    def _count_prolig_interactions(
+
+class _ScanContext:
+    """Per-ligand contact detection context shared across interaction scanners."""
+
+    __slots__ = (
+        "pocket_residues",
+        "prot_conf",
+        "mol_full",
+        "mol_no_h",
+        "lig_conf_full",
+        "lig_conf_heavy",
+        "lig_heavy_pos",
+        "lig_feats",
+        "active_types",
+        "cutoffs",
+        "mode",
+        "hits",
+    )
+
+    def __init__(
         self,
+        pocket_residues: list[dict],
+        prot_conf: Chem.Conformer,
         mol_full: Chem.Mol,
         mol_no_h: Chem.Mol,
-        heavy_to_full: dict[int, int],
-        pocket_residues: list[dict],
-        active_interactions: list[str],
-        count: bool,
+        lig_feats: dict,
+        active_types: set[str],
         cutoffs: dict[str, float],
-    ) -> dict[tuple[str, tuple], int]:
-        """
-        Count protein–ligand interactions per (interaction_type, residue_key) for one ligand.
-        """
-        active_set = set(active_interactions)
-        hits: dict[tuple[str, tuple], set] = {}
+        mode: str,
+    ) -> None:
+        self.pocket_residues = pocket_residues
+        self.prot_conf = prot_conf
+        self.mol_full = mol_full
+        self.mol_no_h = mol_no_h
+        self.lig_conf_full = mol_full.GetConformer()
+        self.lig_conf_heavy = mol_no_h.GetConformer()
+        self.lig_heavy_pos = self.lig_conf_heavy.GetPositions()
+        self.lig_feats = lig_feats
+        self.active_types = active_types
+        self.cutoffs = cutoffs
+        self.mode = mode
+        self.hits: dict[tuple[str, tuple], set] = {}
 
-        def _record(itype: str, res_key: tuple, lig_unit, prot_unit) -> None:
-            hits.setdefault((itype, res_key), set()).add(lig_unit)
-
-        if not pocket_residues or not active_set:
-            return {}
-
-        lig_feats = self._classify_ligand_features(mol_full, mol_no_h, heavy_to_full)
-        prot_conf = self.protein.GetConformer()
-        lig_conf_full = mol_full.GetConformer()
-        lig_conf_heavy = mol_no_h.GetConformer()
-        lig_heavy_pos = lig_conf_heavy.GetPositions()
-
-        need_h_or_xb = bool(active_set & {"HBDonor", "HBAcceptor", "XBDonor", "XBAcceptor", "Clash"})
-        prot_donors = []
-        prot_acceptors = []
-        prot_halogens = []
-        hbond_pairs: set[tuple[tuple, int, int]] = set()
-        if need_h_or_xb:
-            for res in pocket_residues:
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_atom = self.protein.GetAtomWithIdx(p_idx)
-                    anum = p_atom.GetAtomicNum()
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    if anum in (7, 8, 16):
-                        atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                        can_don, can_acc, _ = _protein_hbond_role(
-                            res["residue_name"], res["pdb_residue_name"], atom_name, p_atom
-                        )
-                        if can_don:
-                            prot_donors.append((res_key, p_idx, p_atom, p_pos))
-                        if can_acc:
-                            prot_acceptors.append((res_key, p_idx, p_atom, p_pos))
-                    elif "XBAcceptor" in active_set and anum in (17, 35, 53):
-                        c_nbrs = [nb for nb in p_atom.GetNeighbors() if nb.GetAtomicNum() == 6]
-                        if c_nbrs:
-                            c_pos = np.array(prot_conf.GetAtomPosition(c_nbrs[0].GetIdx()), dtype=float)
-                            prot_halogens.append((res_key, p_idx, p_pos, c_pos))
-
-        max_h_dist = max(DEFAULT_HBOND_H_DIST, cutoffs["hbond_dist"] - 0.5)
-        if "HBDonor" in active_set or "Clash" in active_set:
-            for lig_h_idx, lig_f_idx, _ in lig_feats["donors"]:
-                d_atom = mol_full.GetAtomWithIdx(lig_f_idx)
-                d_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
-                for res_key, p_idx, a_atom, a_pos in prot_acceptors:
-                    dist = float(np.linalg.norm(d_pos - a_pos))
-                    if 2.0 <= dist <= cutoffs["hbond_dist"]:
-                        ok, _ = _eval_hbond_geometry(
-                            d_atom,
-                            d_pos,
-                            a_pos,
-                            lig_conf_full,
-                            cutoffs["hbond_angle"],
-                            DEFAULT_HBOND_HEAVY_ANGLE,
-                            acceptor_atom=a_atom,
-                            acceptor_conf=prot_conf,
-                            max_h_dist=max_h_dist,
-                        )
-                        if ok:
-                            hbond_pairs.add((res_key, p_idx, lig_h_idx))
-                            if "HBDonor" in active_set:
-                                _record("HBDonor", res_key, lig_h_idx, p_idx)
-
-        if "HBAcceptor" in active_set or "Clash" in active_set:
-            for res_key, p_idx, d_atom, d_pos in prot_donors:
-                for lig_h_idx, lig_f_idx in lig_feats["acceptors"]:
-                    a_atom = mol_full.GetAtomWithIdx(lig_f_idx)
-                    a_pos = np.array(lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
-                    dist = float(np.linalg.norm(d_pos - a_pos))
-                    if 2.0 <= dist <= cutoffs["hbond_dist"]:
-                        ok, _ = _eval_hbond_geometry(
-                            d_atom,
-                            d_pos,
-                            a_pos,
-                            prot_conf,
-                            cutoffs["hbond_angle"],
-                            DEFAULT_HBOND_HEAVY_ANGLE,
-                            acceptor_atom=a_atom,
-                            acceptor_conf=lig_conf_full,
-                            max_h_dist=max_h_dist,
-                        )
-                        if ok:
-                            hbond_pairs.add((res_key, p_idx, lig_h_idx))
-                            if "HBAcceptor" in active_set:
-                                _record("HBAcceptor", res_key, lig_h_idx, p_idx)
-
-        if "XBDonor" in active_set:
-            for x_idx, c_idx in lig_feats["halogen_donors"]:
-                x_pos = lig_heavy_pos[x_idx]
-                c_pos = lig_heavy_pos[c_idx]
-                for res_key, p_idx, a_atom, a_pos in prot_acceptors:
-                    dist = float(np.linalg.norm(x_pos - a_pos))
-                    if 2.0 <= dist <= cutoffs["xbond_dist"] and _eval_xbond_geometry(
-                        c_pos,
-                        x_pos,
-                        a_pos,
-                        a_atom,
-                        prot_conf,
-                        cutoffs["xbond_donor_angle"],
-                        cutoffs["xbond_acceptor_angle"],
-                    ):
-                        _record("XBDonor", res_key, x_idx, p_idx)
-
-        if "XBAcceptor" in active_set and prot_halogens:
-            for res_key, p_idx, x_pos, c_pos in prot_halogens:
-                for lig_h_idx, _ in lig_feats["acceptors"]:
-                    a_atom = mol_no_h.GetAtomWithIdx(lig_h_idx)
-                    a_pos = lig_heavy_pos[lig_h_idx]
-                    dist = float(np.linalg.norm(x_pos - a_pos))
-                    if 2.0 <= dist <= cutoffs["xbond_dist"] and _eval_xbond_geometry(
-                        c_pos,
-                        x_pos,
-                        a_pos,
-                        a_atom,
-                        lig_conf_heavy,
-                        cutoffs["xbond_donor_angle"],
-                        cutoffs["xbond_acceptor_angle"],
-                    ):
-                        _record("XBAcceptor", res_key, lig_h_idx, p_idx)
-
-        need_pi = bool(active_set & {"PiStacking", "FaceToFace", "EdgeToFace", "CationPi"})
-        if need_pi:
-            for res in pocket_residues:
-                if res["residue_name"] not in PROTEIN_AROMATIC_RESIDUES:
-                    continue
-                res_key = _residue_key(res)
-                for p_ring, p_cent, p_norm in self._extract_protein_aromatic_rings(res):
-                    if active_set & {"PiStacking", "FaceToFace", "EdgeToFace"}:
-                        for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
-                            is_f2f, is_e2f, _, _ = _eval_pi_stacking_geometry(
-                                p_cent,
-                                p_norm,
-                                l_cent,
-                                l_norm,
-                                cutoffs["pi_stacking_dist"],
-                                cutoffs["pi_face_dist"],
-                                cutoffs["pi_face_angle"],
-                                cutoffs["pi_edge_angle"],
-                            )
-                            if is_f2f or is_e2f:
-                                if "PiStacking" in active_set:
-                                    _record("PiStacking", res_key, l_ring, p_ring)
-                                if is_f2f and "FaceToFace" in active_set:
-                                    _record("FaceToFace", res_key, l_ring, p_ring)
-                                if is_e2f and "EdgeToFace" in active_set:
-                                    _record("EdgeToFace", res_key, l_ring, p_ring)
-
-                    if "CationPi" in active_set:
-                        for l_pos_idx in lig_feats["pos_atoms"]:
-                            l_pos = lig_heavy_pos[l_pos_idx]
-                            dist = float(np.linalg.norm(p_cent - l_pos))
-                            if (
-                                dist <= cutoffs["cation_pi_dist"]
-                                and _cation_pi_angle(l_pos, p_cent, p_norm) <= cutoffs["cation_pi_angle"]
-                            ):
-                                _record("CationPi", res_key, l_pos_idx, p_ring)
-
-        if "PiCation" in active_set and lig_feats["arom_rings"]:
-            for res in pocket_residues:
-                cation_names = _protein_pi_cation_names(res)
-                if not cation_names:
-                    continue
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    atom_name = self.protein.GetAtomWithIdx(p_idx).GetPDBResidueInfo().GetName().strip().upper()
-                    if atom_name not in cation_names:
-                        continue
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_ring, l_cent, l_norm in lig_feats["arom_rings"]:
-                        dist = float(np.linalg.norm(p_pos - l_cent))
-                        if (
-                            dist <= cutoffs["cation_pi_dist"]
-                            and _cation_pi_angle(p_pos, l_cent, l_norm) <= cutoffs["cation_pi_angle"]
-                        ):
-                            _record("PiCation", res_key, l_ring, p_idx)
-
-        if active_set & {"Cationic", "Anionic"}:
-            for res in pocket_residues:
-                pos_names, neg_names = _protein_pos_neg_atom_names(res)
-                if not pos_names and not neg_names:
-                    continue
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    atom_name = self.protein.GetAtomWithIdx(p_idx).GetPDBResidueInfo().GetName().strip().upper()
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    if "Anionic" in active_set and atom_name in pos_names:
-                        for l_idx in lig_feats["neg_atoms"]:
-                            if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["ionic_dist"]:
-                                _record("Anionic", res_key, l_idx, p_idx)
-                    if "Cationic" in active_set and atom_name in neg_names:
-                        for l_idx in lig_feats["pos_atoms"]:
-                            if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["ionic_dist"]:
-                                _record("Cationic", res_key, l_idx, p_idx)
-
-        metal_pairs: set[tuple[tuple, int, int]] = set()
-        if ("MetalAcceptor" in active_set or "Clash" in active_set) and lig_feats["metal_acceptors"]:
-            for res in pocket_residues:
-                if not res["is_metal"]:
-                    continue
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_idx in lig_feats["metal_acceptors"]:
-                        if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["metal_dist"]:
-                            metal_pairs.add((res_key, p_idx, l_idx))
-                            if "MetalAcceptor" in active_set:
-                                _record("MetalAcceptor", res_key, l_idx, p_idx)
-
-        if ("MetalDonor" in active_set or "Clash" in active_set) and lig_feats["metal_atoms"]:
-            for res in pocket_residues:
-                if res["is_metal"] or res["is_water"]:
-                    continue
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_atom = self.protein.GetAtomWithIdx(p_idx)
-                    if p_atom.GetAtomicNum() in (7, 8, 16) and p_atom.GetFormalCharge() <= 0:
-                        p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                        for l_idx in lig_feats["metal_atoms"]:
-                            if float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx])) <= cutoffs["metal_dist"]:
-                                metal_pairs.add((res_key, p_idx, l_idx))
-                                if "MetalDonor" in active_set:
-                                    _record("MetalDonor", res_key, l_idx, p_idx)
-
-        if "Hydrophobic" in active_set and lig_feats["hydrophobes"]:
-            lig_hyd_indices = sorted(lig_feats["hydrophobes"])
-            for res in pocket_residues:
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_atom = self.protein.GetAtomWithIdx(p_idx)
-                    atom_name = p_atom.GetPDBResidueInfo().GetName().strip().upper()
-                    if not _is_protein_hydrophobic_atom(res, atom_name, p_atom):
-                        continue
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    for l_idx in lig_hyd_indices:
-                        dist = float(np.linalg.norm(p_pos - lig_heavy_pos[l_idx]))
-                        if 2.0 <= dist <= cutoffs["hydrophobic_dist"]:
-                            _record("Hydrophobic", res_key, l_idx, p_idx)
-
-        if "VdWContact" in active_set and len(lig_heavy_pos) > 0:
-            pt = Chem.GetPeriodicTable()
-            lig_rvdw = np.array(
-                [pt.GetRvdw(a.GetAtomicNum()) for a in mol_no_h.GetAtoms()],
-                dtype=float,
+    def record(
+        self,
+        best: dict,
+        key: tuple,
+        count_type: str,
+        res: dict,
+        res_key: tuple,
+        is_bb: bool,
+        rec_type: str,
+        lig_idxs: tuple[int, ...],
+        lig_unit,
+        atom_name: str,
+        dist: float,
+        angle: Optional[float],
+        lig_pt: np.ndarray,
+        prot_pt: np.ndarray,
+    ) -> None:
+        if self.mode == "counts":
+            self.hits.setdefault((count_type, res_key), set()).add(lig_unit)
+        elif key not in best or dist < best[key]["distance"]:
+            best[key] = _make_row(
+                res, res_key, is_bb, rec_type, lig_idxs, atom_name, dist, angle, lig_pt, prot_pt
             )
-            tol = cutoffs["vdw_tolerance"]
-            for res in pocket_residues:
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_atom = self.protein.GetAtomWithIdx(p_idx)
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    p_r = pt.GetRvdw(p_atom.GetAtomicNum())
-                    dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
-                    for l_idx in np.where(dists <= lig_rvdw + p_r + tol)[0]:
-                        _record("VdWContact", res_key, int(l_idx), p_idx)
-
-        if "Clash" in active_set and len(lig_heavy_pos) > 0:
-            clash_cutoff = cutoffs["clash_dist"]
-            for res in pocket_residues:
-                if res["is_water"]:
-                    continue
-                res_key = _residue_key(res)
-                for p_idx in res["heavy_atom_indices"]:
-                    p_pos = np.array(prot_conf.GetAtomPosition(p_idx), dtype=float)
-                    dists = np.linalg.norm(lig_heavy_pos - p_pos, axis=1)
-                    for l_idx in np.where(dists < clash_cutoff)[0]:
-                        pair = (res_key, p_idx, int(l_idx))
-                        if pair not in hbond_pairs and pair not in metal_pairs:
-                            _record("Clash", res_key, int(l_idx), p_idx)
-
-        if not count:
-            return {k: 1 for k, v in hits.items() if v}
-        return {k: len(v) for k, v in hits.items() if v}
 
 
 def _connected_atom_patches(mol: Chem.Mol, atom_indices: list[int]) -> list[tuple[int, ...]]:
@@ -4091,7 +4013,9 @@ def _eval_xbond_geometry(
                 _angle_deg(x_pos, a_pos, np.array(acceptor_conf.GetAtomPosition(nbr.GetIdx()), dtype=float))
                 for nbr in acc_heavy
             ]
-            if float(np.mean(acc_angles)) < min_acceptor_angle or min(acc_angles) < 75.0:
+            if float(np.mean(acc_angles)) < min_acceptor_angle or min(acc_angles) < min(
+                75.0, min_acceptor_angle
+            ):
                 return False
     return True
 

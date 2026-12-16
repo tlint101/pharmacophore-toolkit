@@ -30,6 +30,7 @@ __all__ = [
     "DEFAULT_HBOND_H_DIST",
     "DEFAULT_HBOND_ACCEPTOR_ANGLE",
     "DEFAULT_HBOND_HEAVY_ANGLE",
+    "DEFAULT_PLI_CUTOFFS",
     "PROLIG_INTERACTION_ORDER",
     "PROLIG_DEFAULT_INTERACTIONS",
     # PLI & PyMOL color palettes
@@ -192,6 +193,26 @@ DEFAULT_HBOND_ACCEPTOR_ANGLE = 90.0
 
 #: Default minimum heavy-atom Donor...Acceptor–Base angle in degrees for 3D H-bond detection.
 DEFAULT_HBOND_HEAVY_ANGLE = 90.0
+
+#: Canonical default geometric cutoff parameters (Å and degrees) shared across all ``PLI`` detection engines.
+DEFAULT_PLI_CUTOFFS: dict[str, float] = {
+    "hbond_dist": 3.5,
+    "hbond_angle": 120.0,
+    "xbond_dist": 3.5,
+    "xbond_donor_angle": 120.0,
+    "xbond_acceptor_angle": 90.0,
+    "hydrophobic_dist": 4.0,
+    "ionic_dist": 5.0,
+    "pi_stacking_dist": 5.5,
+    "pi_face_dist": 4.4,
+    "pi_face_angle": 30.0,
+    "pi_edge_angle": 60.0,
+    "cation_pi_dist": 6.0,
+    "cation_pi_angle": 30.0,
+    "metal_dist": 2.8,
+    "vdw_tolerance": 0.0,
+    "clash_dist": 2.2,
+}
 
 #: Canonical ordering of interaction types reported by ``PLI.to_df()`` and ``PLI.plot_barcode()``.
 PROLIG_INTERACTION_ORDER = (
