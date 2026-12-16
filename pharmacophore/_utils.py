@@ -19,10 +19,277 @@ def _contains_bool(value) -> bool:
     if isinstance(value, (bool, np.bool_)):
         return True
     if isinstance(value, np.ndarray):
-        return value.dtype == np.bool_ or any(_contains_bool(x) for x in value.flat)
+        if value.dtype == np.bool_:
+            return True
+        return value.dtype == object and any(_contains_bool(x) for x in value.flat)
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return any(_contains_bool(x) for x in value)
+    if hasattr(value, "to_numpy") and callable(value.to_numpy):
+        return _contains_bool(value.to_numpy())
     return False
+
+
+CONCENTRATION_OFFSETS: dict[str, float] = {
+    "nM": 9.0,
+    "uM": 6.0,
+    "µM": 6.0,
+    "mM": 3.0,
+}
+
+_HIGHER_IS_BETTER_UNITS = frozenset(
+    {"%", "pct", "percent", "pic50", "pki", "pec50", "pkd", "pac50", "pgi50", "pkb", "raw"}
+)
+
+
+def coerce_activity_array(values) -> np.ndarray:
+    """
+    Coerce numeric or comma-formatted string activity values to a 1D ``float64`` NumPy array.
+
+    Rejects boolean values (``bool`` / ``np.bool_``) with ``ValueError``.
+
+    :param values: Sequence
+        Iterable or array of numeric or comma-formatted string activity values.
+
+    :return: np.ndarray
+        1D ``float64`` NumPy array of coerced activity values.
+    """
+    if _contains_bool(values):
+        raise ValueError("Activity values cannot contain boolean values.")
+    arr = np.asarray(values)
+    if np.issubdtype(arr.dtype, np.number):
+        return arr.astype(np.float64)
+    cleaned = [str(v).replace(",", "") for v in arr.tolist()]
+    return np.asarray(cleaned, dtype=np.float64)
+
+
+def to_pscale(activity: Optional[Sequence], units: str = "nM") -> list[float]:
+    """
+    Convert activity values to a higher-is-better numeric potency scale.
+
+    Molar concentration units (``'nM'``, ``'uM'``/``'µM'``, ``'mM'``) are converted via
+    ``-log10(c_M)``. Higher-is-better scales (``'%'``, ``'pIC50'``, ``'pKi'``, ``'pEC50'``,
+    ``'pKd'``, ``'pAC50'``, ``'pGI50'``, ``'pKb'``, ``'raw'``) are returned as floats directly.
+
+    :param activity: Optional[Sequence]
+        Activity values to convert.
+    :param units: str
+        Activity unit identifier. Defaults to ``'nM'``.
+
+    :return: list[float]
+        Converted higher-is-better potency values.
+    """
+    if units is None or not isinstance(units, str):
+        raise ValueError(f"Invalid units={units!r}.")
+    if _contains_bool(activity):
+        raise ValueError("Error! Input Activity cannot contain boolean values!")
+    unit_clean = units.strip()
+    unit_lower = unit_clean.lower()
+
+    if unit_clean in CONCENTRATION_OFFSETS:
+        arr = np.asarray(activity, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Error! Input Activity must be finite numbers!")
+        if np.any(arr <= 0):
+            raise ValueError("Error! Input Activity must be greater than 0!")
+        offset = CONCENTRATION_OFFSETS[unit_clean]
+        return [float(offset - np.log10(v)) for v in arr]
+
+    if unit_lower in _HIGHER_IS_BETTER_UNITS:
+        arr = np.asarray(activity, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Error! Input Activity must be finite numbers!")
+        return [float(v) for v in arr]
+
+    raise ValueError(
+        f"Unsupported units={units!r}. Expected 'nM', 'uM'/'µM', 'mM', '%', "
+        "'pIC50', 'pKi', 'pEC50', 'pKd', 'pAC50', 'pGI50', 'pKb', or 'raw'."
+    )
+
+
+def resolve_mol_index(
+    mol: Union[int, str],
+    names: Sequence[str],
+    *,
+    allow_negative: bool = False,
+    not_found_exc: type[Exception] = ValueError,
+    label: str = "Molecule",
+) -> int:
+    """
+    Resolve a 0-based integer index or molecule name string into a validated index in ``names``.
+
+    Rejects booleans (``bool`` / ``np.bool_``) with ``TypeError``, accepts ``int`` and
+    ``np.integer``, and matches strings by exact match first, then stripped case-insensitive match.
+
+    :param mol: Union[int, str]
+        0-based integer index or molecule name string.
+    :param names: Sequence[str]
+        Ordered sequence of molecule names.
+    :param allow_negative: bool
+        When ``True``, allow negative Python-style indices (e.g. ``-1``). Defaults to ``False``.
+    :param not_found_exc: type[Exception]
+        Exception type raised when a string name is not found. Defaults to ``ValueError``.
+    :param label: str
+        Human-readable entity label used in error messages (e.g. ``'Molecule'`` or ``'Ligand'``).
+
+    :return: int
+        Validated 0-based index into ``names``.
+    """
+    n_items = len(names)
+    if isinstance(mol, (bool, np.bool_)):
+        raise TypeError(f"mol must be a 0-based integer index or a {label.lower()} name string.")
+    if isinstance(mol, (int, np.integer)):
+        idx = int(mol)
+        if allow_negative and idx < 0:
+            idx += n_items
+        if not (0 <= idx < n_items):
+            raise IndexError(f"{label} index {mol} out of range for {n_items} {label.lower()}(s).")
+        return idx
+    if isinstance(mol, str):
+        for i, name in enumerate(names):
+            if name == mol:
+                return i
+        mol_ci = mol.strip().lower()
+        for i, name in enumerate(names):
+            if name.lower() == mol_ci:
+                return i
+        raise not_found_exc(f"{label} {mol!r} not found. Available: {list(names)}")
+    raise TypeError(f"mol must be a 0-based integer index or a {label.lower()} name string.")
+
+
+def extract_mol_name(mol: Chem.Mol, fallback: str = "") -> str:
+    """
+    Return a molecule's stripped ``_Name`` property when non-empty, else ``fallback``.
+
+    :param mol: Chem.Mol
+        RDKit molecule to inspect.
+    :param fallback: str
+        Fallback string returned when ``_Name`` is absent or blank. Defaults to ``''``.
+
+    :return: str
+        Extracted molecule name or ``fallback``.
+    """
+    prop_name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+    return prop_name or fallback
+
+
+def normalize_mol_names(
+    mol_names: Union[str, Sequence],
+    count: int,
+    *,
+    item_label: str = "molecules",
+) -> list[str]:
+    """
+    Validate and normalize ``mol_names`` against ``count`` items.
+
+    Accepts a single string (when ``count == 1``) or a sequence of length ``count``.
+    ``None`` entries are normalized to ``''``; other entries are converted via ``str``.
+
+    :param mol_names: Union[str, Sequence]
+        Single molecule name string or sequence of names.
+    :param count: int
+        Expected number of names.
+    :param item_label: str
+        Label describing the items in length-mismatch errors (e.g. ``'molecules'`` or ``'query_mols'``).
+
+    :return: list[str]
+        Normalized list of ``count`` strings.
+    """
+    if isinstance(mol_names, str):
+        names_list: list = [mol_names]
+    elif isinstance(mol_names, np.ndarray) and mol_names.ndim == 1:
+        names_list = mol_names.tolist()
+    elif isinstance(mol_names, Sequence) and not isinstance(mol_names, (bytes, bytearray)):
+        names_list = list(mol_names)
+    else:
+        raise TypeError("mol_names must be a string or a sequence of strings.")
+
+    if len(names_list) != count:
+        raise ValueError(
+            f"Length of mol_names ({len(names_list)}) must match number of {item_label} ({count})."
+        )
+    return ["" if n is None else str(n) for n in names_list]
+
+
+def coincident_feature_wedges(
+    feats: Sequence,
+    *,
+    decimals: int = 3,
+) -> list[tuple[int, int, Optional[float], Optional[float]]]:
+    """
+    Group pharmacophore features sharing identical rounded 3D coordinates into equal spherical wedges.
+
+    :param feats: Sequence
+        Sequence of feature entries ``[family, atom_indices, x, y, z, ...]``.
+    :param decimals: int
+        Coordinate rounding precision used to detect coincident positions. Defaults to ``3``.
+
+    :return: list[tuple[int, int, Optional[float], Optional[float]]]
+        Per-feature ``(rank, group_size, phi0, phi1)`` tuples aligned with ``feats``.
+        Standalone features have ``rank=0, group_size=1, phi0=None, phi1=None``; coincident
+        features partition ``[0, 2*pi)`` evenly across ``group_size`` wedges.
+    """
+    keys = [
+        (round(float(feat[2]), decimals), round(float(feat[3]), decimals), round(float(feat[4]), decimals))
+        for feat in feats
+    ]
+    coord_groups: dict[tuple[float, float, float], list[int]] = {}
+    for idx, key in enumerate(keys):
+        coord_groups.setdefault(key, []).append(idx)
+
+    result: list[tuple[int, int, Optional[float], Optional[float]]] = []
+    for idx, key in enumerate(keys):
+        group = coord_groups[key]
+        k = len(group)
+        if k == 1:
+            result.append((0, 1, None, None))
+        else:
+            rank = group.index(idx)
+            phi0 = 2.0 * math.pi * rank / k
+            phi1 = 2.0 * math.pi * (rank + 1) / k
+            result.append((rank, k, phi0, phi1))
+    return result
+
+
+def strip_hs_with_index_map(
+    mol: Chem.Mol,
+    *,
+    remove_isotopes: bool = False,
+) -> tuple[Chem.Mol, dict[int, int], dict[int, int]]:
+    """
+    Remove explicit hydrogens from a copy of ``mol`` and return bidirectional atom-index maps.
+
+    Temporary tagging properties are cleared from the returned heavy-atom molecule.
+
+    :param mol: Chem.Mol
+        Input RDKit molecule (not modified in place).
+    :param remove_isotopes: bool
+        When ``True``, also remove isotopic hydrogens (e.g. ``[2H]`` / ``[3H]``). Defaults to ``False``.
+
+    :return: tuple[Chem.Mol, dict[int, int], dict[int, int]]
+        Tuple of ``(mol_no_h, full_to_heavy_idx, heavy_to_full_idx)``.
+    """
+    prop_key = "_ph_full_idx"
+    tagged = Chem.Mol(mol)
+    for atom in tagged.GetAtoms():
+        atom.SetIntProp(prop_key, atom.GetIdx())
+
+    if remove_isotopes:
+        params = Chem.RemoveHsParameters()
+        params.removeIsotopes = True
+        mol_no_h = Chem.RemoveHs(tagged, params)
+    else:
+        mol_no_h = Chem.RemoveHs(tagged)
+
+    full_to_heavy: dict[int, int] = {}
+    heavy_to_full: dict[int, int] = {}
+    for atom in mol_no_h.GetAtoms():
+        full_idx = atom.GetIntProp(prop_key)
+        heavy_idx = atom.GetIdx()
+        full_to_heavy[full_idx] = heavy_idx
+        heavy_to_full[heavy_idx] = full_idx
+        atom.ClearProp(prop_key)
+
+    return mol_no_h, full_to_heavy, heavy_to_full
 
 
 def color_convert(color: Union[str, Sequence[float]]) -> tuple[float, float, float]:
@@ -198,12 +465,8 @@ def resolve_pml_output_paths(
     :return: tuple[list[str], list[str]]
         Tuple of ``(output_paths, safe_names)`` aligned with ``mol_names``.
     """
-    if savepath is None or not isinstance(savepath, (str, os.PathLike)):
-        raise ValueError("savepath must be a non-empty .pml file path or output directory.")
-    raw_path = os.fspath(savepath)
-    if not isinstance(raw_path, str):
-        raise ValueError("savepath must be a non-empty .pml file path or output directory.")
-    savepath_str = raw_path.strip()
+    raw_path = os.fspath(savepath) if isinstance(savepath, (str, os.PathLike)) else None
+    savepath_str = raw_path.strip() if isinstance(raw_path, str) else ""
     if not savepath_str:
         raise ValueError("savepath must be a non-empty .pml file path or output directory.")
     if not mol_names:
@@ -212,33 +475,28 @@ def resolve_pml_output_paths(
     safe_names = unique_pymol_names(mol_names)
     is_pml_file = savepath_str.lower().endswith(".pml")
 
-    if len(safe_names) == 1:
-        if is_pml_file:
-            if os.path.isdir(savepath_str):
-                raise ValueError(
-                    f"savepath {savepath_str!r} is an existing directory; expected a .pml file path."
-                )
-            parent_dir = os.path.dirname(savepath_str)
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
-            return [savepath_str], safe_names
-        if os.path.isfile(savepath_str):
-            raise ValueError(
-                f"savepath {savepath_str!r} is an existing file; expected a .pml file path or output directory."
-            )
-        os.makedirs(savepath_str, exist_ok=True)
-        return [os.path.join(savepath_str, f"{safe_names[0]}_{suffix}.pml")], safe_names
-
     if is_pml_file:
-        raise ValueError(
-            f"Multiple molecules ({len(safe_names)}) require an output directory for savepath, "
-            f"got .pml file path {savepath_str!r}."
-        )
+        if len(safe_names) > 1:
+            raise ValueError(
+                f"Multiple molecules ({len(safe_names)}) require an output directory for savepath, "
+                f"got .pml file path {savepath_str!r}."
+            )
+        if os.path.isdir(savepath_str):
+            raise ValueError(
+                f"savepath {savepath_str!r} is an existing directory; expected a .pml file path."
+            )
+        parent_dir = os.path.dirname(savepath_str)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        return [savepath_str], safe_names
+
     if os.path.isfile(savepath_str):
-        raise ValueError(
-            f"savepath {savepath_str!r} is an existing file; expected an output directory for "
-            f"{len(safe_names)} molecules."
+        expected = (
+            "a .pml file path or output directory"
+            if len(safe_names) == 1
+            else f"an output directory for {len(safe_names)} molecules"
         )
+        raise ValueError(f"savepath {savepath_str!r} is an existing file; expected {expected}.")
     os.makedirs(savepath_str, exist_ok=True)
     return [os.path.join(savepath_str, f"{name}_{suffix}.pml") for name in safe_names], safe_names
 

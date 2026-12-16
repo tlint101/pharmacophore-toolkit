@@ -25,15 +25,21 @@ from pharmacophore.constants import (
     FIELD_HEX_COLORS,
 )
 from pharmacophore._utils import (
+    coerce_activity_array,
+    extract_mol_name,
     import_marimo,
     json_for_script,
+    normalize_mol_names,
     pymol_resi_expr,
     resolve_color_palette,
+    resolve_mol_index,
     resolve_pml_output_paths,
     rgb_to_hex,
     sanitize_pymol_name,
+    strip_hs_with_index_map,
+    to_pscale,
 )
-from pharmacophore.sar import _calculate_fingerprint, _to_pscale, _resolve_name_col
+from pharmacophore.sar import _calculate_fingerprint, _resolve_name_col
 
 _CLIFF_LAYERS = ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav")
 _ACTIVE_LAYERS = ("ActiveNeg", "ActivePos", "ActiveHydrophobic")
@@ -536,11 +542,7 @@ def _align_3d_series(
     no_h_mols = []
     h2f_maps = []
     for mol in aligned:
-        tagged = Chem.Mol(mol)
-        for atom in tagged.GetAtoms():
-            atom.SetIntProp("_cliff_full_idx", atom.GetIdx())
-        stripped = Chem.RemoveHs(tagged)
-        h2f = {a.GetIdx(): a.GetIntProp("_cliff_full_idx") for a in stripped.GetAtoms()}
+        stripped, _, h2f = strip_hs_with_index_map(mol)
         no_h_mols.append(stripped)
         h2f_maps.append(h2f)
 
@@ -659,7 +661,7 @@ def _match_mols_to_data(
     stem_smiles: dict[str, str] = {}
     ambiguous_stems: set[str] = set()
     for idx, (m, can) in enumerate(zip(raw_mols, raw_can_iso)):
-        nm = m.GetProp("_Name").strip() if m.HasProp("_Name") else ""
+        nm = extract_mol_name(m)
         if not nm:
             continue
         idx_by_name.setdefault(nm, idx)
@@ -820,12 +822,10 @@ class Cliffs:
         df = data.copy().reset_index(drop=True)
         self.name_col = _resolve_name_col(df, name_col)
 
-        if pd.api.types.is_numeric_dtype(df[act_col]):
-            df[act_col] = df[act_col].astype(float)
-        else:
-            df[act_col] = df[act_col].astype(str).str.replace(",", "", regex=False).astype(float)
+        coerced = coerce_activity_array(df[act_col])
+        df[act_col] = coerced
 
-        potency = _to_pscale(df[act_col].tolist(), units)
+        potency = to_pscale(coerced.tolist(), units)
         df["pActivity"] = potency
         if "pIC50" not in df.columns:
             df["pIC50"] = potency
@@ -908,20 +908,13 @@ class Cliffs:
         self._pli_contact_cache: dict[float, pd.DataFrame] = {}
 
     def _resolve_mol_index(self, mol: Union[int, str]) -> int:
-        if isinstance(mol, (int, np.integer)):
-            idx = int(mol)
-            if not (0 <= idx < len(self.mols)):
-                raise IndexError(f"Molecule index {idx} out of range for {len(self.mols)} molecules.")
-            return idx
-        if isinstance(mol, str):
-            exact = [i for i, nm in enumerate(self.mol_names) if nm == mol]
-            if exact:
-                return exact[0]
-            ci = [i for i, nm in enumerate(self.mol_names) if nm.lower() == mol.strip().lower()]
-            if ci:
-                return ci[0]
-            raise ValueError(f"Molecule {mol!r} not found. Available: {self.mol_names}")
-        raise TypeError("mol must be a 0-based integer index or molecule name string.")
+        return resolve_mol_index(
+            mol,
+            self.mol_names,
+            allow_negative=False,
+            not_found_exc=ValueError,
+            label="Molecule",
+        )
 
     def _ensure_mol_fields(self) -> None:
         if self._mol_fields is not None:
@@ -1413,15 +1406,10 @@ class Cliffs:
                 q_mols = _load_mols_input(query_mols)
 
             if mol_names is not None:
-                mol_names_list = [mol_names] if isinstance(mol_names, str) else list(mol_names)
-                if len(mol_names_list) != len(q_mols):
-                    raise ValueError(
-                        f"Length of mol_names ({len(mol_names_list)}) must match query_mols ({len(q_mols)})."
-                    )
-                q_names = [str(nm) for nm in mol_names_list]
+                q_names = normalize_mol_names(mol_names, len(q_mols), item_label="query_mols")
             else:
                 q_names = [
-                    (m.GetProp("_Name").strip() if m.HasProp("_Name") and m.GetProp("_Name").strip() else f"Query_{i}")
+                    extract_mol_name(m, fallback=f"Query_{i}")
                     for i, m in enumerate(q_mols)
                 ]
 

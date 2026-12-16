@@ -18,14 +18,19 @@ from matplotlib.offsetbox import AnnotationBbox, OffsetImage
 from typing import Optional, Union
 
 from pharmacophore._utils import (
+    CONCENTRATION_OFFSETS,
+    coerce_activity_array,
     color_convert,
+    extract_mol_name,
     import_marimo,
     is_hbond_acceptor_nitrogen,
     json_for_script,
+    normalize_mol_names,
+    resolve_mol_index,
     resolve_pml_output_paths,
+    strip_hs_with_index_map,
+    to_pscale as _to_pscale,
 )
-
-_CONCENTRATION_UNITS = frozenset({"nM", "uM", "µM", "mM"})
 
 
 def _cliff_atom_roles(atom: Chem.Atom) -> tuple[bool, bool]:
@@ -86,16 +91,21 @@ class SAR:
         self.name_col = _resolve_name_col(data, name_col)
 
         # coerce activity column to float
-        if pd.api.types.is_numeric_dtype(data[act_col]):
-            data[act_col] = data[act_col].astype(float)
-        else:
-            data[act_col] = data[act_col].astype(str).str.replace(',', '', regex=False).astype(float)
+        coerced = coerce_activity_array(data[act_col])
+        data[act_col] = coerced
 
         # calculate and add pIC50 and append to data
-        act_list = data[act_col].tolist()
-        pIC = _to_pscale(act_list, units)
+        pIC = _to_pscale(coerced.tolist(), units)
         data['pIC50'] = pIC
         self.data = data
+
+    def _active_name_col(self) -> Optional[str]:
+        """Return the active compound-identifier column in ``self.data``, or ``None`` if unavailable."""
+        if self.name_col and self.name_col in self.data.columns:
+            return self.name_col
+        if "name" in self.data.columns:
+            return "name"
+        return None
 
     # todo add different fp types?
     def calc_LiPE(self, smi_col: Optional[list] = None, act_col: Optional[list] = None):
@@ -175,10 +185,9 @@ class SAR:
         data['fp'] = [_calculate_fingerprint(x, fp_type=type, radius=radius, fpSize=bits) for x in mol_list]
         fp_list = data['fp'].tolist()
 
-        if self.name_col is not None and self.name_col in data.columns:
-            mol_names = [str(v) for v in data[self.name_col].tolist()]
-        elif 'name' in data.columns:
-            mol_names = [str(v) for v in data['name'].tolist()]
+        id_col = self._active_name_col()
+        if id_col is not None:
+            mol_names = [str(v) for v in data[id_col].tolist()]
         else:
             mol_names = [f"Mol_{k}" for k in range(len(data))]
 
@@ -299,8 +308,8 @@ class SAR:
         self.atom_difference = atom_difference
 
         if legend is None:
-            id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else "name"
-            if id_col in self.data.columns:
+            id_col = self._active_name_col()
+            if id_col is not None:
                 legend = [str(v) for v in self.data[id_col].tolist()]
             else:
                 raise KeyError("Cannot find 'name' (or configured name_col) column. No legend set!")
@@ -352,16 +361,10 @@ class SAR:
         if self._mcs_mol is not None:
             match_atoms = mol.GetSubstructMatch(self._mcs_mol)
             if not match_atoms and any(a.GetAtomicNum() == 1 for a in mol.GetAtoms()):
-                tagged = Chem.Mol(mol)
-                for atom in tagged.GetAtoms():
-                    atom.SetIntProp("_sar_full_idx", atom.GetIdx())
-                mol_no_h = Chem.RemoveHs(tagged)
+                mol_no_h, _, heavy_to_full = strip_hs_with_index_map(mol)
                 no_h_match = mol_no_h.GetSubstructMatch(self._mcs_mol)
                 if no_h_match:
-                    match_atoms = tuple(
-                        mol_no_h.GetAtomWithIdx(i).GetIntProp("_sar_full_idx")
-                        for i in no_h_match
-                    )
+                    match_atoms = tuple(heavy_to_full[i] for i in no_h_match)
             if match_atoms:
                 match_set = set(match_atoms)
                 return [
@@ -404,22 +407,10 @@ class SAR:
     ) -> list[str]:
         """Resolve molecule names from explicit input, ``_Name``, ``self.data['name']``, or canonical SMILES."""
         if mol_names is not None:
-            if isinstance(mol_names, str):
-                if len(mol_list) != 1:
-                    raise ValueError(
-                        f"Expected {len(mol_list)} molecule names in mol_names, got single string {mol_names!r}."
-                    )
-                return [mol_names]
-            if isinstance(mol_names, (list, tuple)):
-                if len(mol_names) != len(mol_list):
-                    raise ValueError(
-                        f"Length of mol_names ({len(mol_names)}) must match number of molecules ({len(mol_list)})."
-                    )
-                return ["" if n is None else str(n) for n in mol_names]
-            raise TypeError("mol_names must be a string or a sequence of strings.")
+            return normalize_mol_names(mol_names, len(mol_list))
 
-        id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else "name"
-        has_name_col = id_col in self.data.columns
+        id_col = self._active_name_col()
+        has_name_col = id_col is not None
         smi_to_name: dict[str, str] = {}
         if has_name_col and self.smi_col in self.data.columns:
             for smi_val, name_val in zip(self.data[self.smi_col].tolist(), self.data[id_col].tolist()):
@@ -432,7 +423,7 @@ class SAR:
 
         resolved: list[str] = []
         for i, mol in enumerate(mol_list):
-            prop_name = mol.GetProp("_Name").strip() if mol.HasProp("_Name") else ""
+            prop_name = extract_mol_name(mol)
             if prop_name:
                 resolved.append(prop_name)
                 continue
@@ -845,18 +836,17 @@ class SAR:
             potency_metric = _infer_potency_metric(self.units, self.act_col, self.data)
 
         # Resolve focus compound name from integer row index or string name
-        id_col = self.name_col if (self.name_col and self.name_col in self.data.columns) else (
-            "name" if "name" in self.data.columns else None
-        )
-        if isinstance(mol, (int, np.integer)):
-            idx = int(mol)
-            if not (0 <= idx < len(self.data)):
-                raise IndexError(f"mol index {idx} out of range for {len(self.data)} molecules.")
-            focus_query = str(self.data[id_col].iloc[idx]) if id_col is not None else f"Mol_{idx}"
-        elif isinstance(mol, str):
+        id_col = self._active_name_col()
+        if isinstance(mol, str):
             focus_query = mol
         else:
-            raise TypeError("mol must be a 0-based integer index or compound name string.")
+            row_names = (
+                [str(v) for v in self.data[id_col].tolist()]
+                if id_col is not None
+                else [f"Mol_{i}" for i in range(len(self.data))]
+            )
+            idx = resolve_mol_index(mol, row_names, allow_negative=False, label="Molecule")
+            focus_query = row_names[idx]
 
         return _render_cliff_wheel_from_sali(
             sali_df=table,
@@ -960,7 +950,7 @@ def _infer_potency_metric(
                     if from_meta is not None:
                         return from_meta
 
-    if str(units).strip() in _CONCENTRATION_UNITS:
+    if str(units).strip() in CONCENTRATION_OFFSETS:
         return "pIC50"
     return str(act_col).strip() if act_col else "Activity"
 
@@ -1478,40 +1468,6 @@ def _write_single_cliff_pml(
 
     if verbose:
         print(f"Activity cliff script written to {savepath}.")
-
-
-def _to_pscale(activity: Optional[list], units: str = "nM"):
-    """
-    Convert activity values to a higher-is-better numeric potency scale.
-
-    Molar concentration units (``'nM'``, ``'uM'``/``'µM'``, ``'mM'``) are converted via
-    ``-log10(c_M)``. Higher-is-better scales (``'%'``, ``'pIC50'``, ``'pKi'``, ``'pEC50'``,
-    ``'pKd'``, ``'raw'``) are returned as floats directly.
-    """
-    if units is None or not isinstance(units, str):
-        raise ValueError(f"Invalid units={units!r}.")
-    unit_clean = units.strip()
-    unit_lower = unit_clean.lower()
-
-    if unit_clean in ("nM", "uM", "µM", "mM"):
-        arr = np.asarray(activity, dtype=np.float64)
-        if not np.all(np.isfinite(arr)):
-            raise ValueError("Error! Input Activity must be finite numbers!")
-        if np.any(arr <= 0):
-            raise ValueError("Error! Input Activity must be greater than 0!")
-        offset = {"nM": 9.0, "uM": 6.0, "µM": 6.0, "mM": 3.0}[unit_clean]
-        return [float(offset - np.log10(v)) for v in arr]
-
-    if unit_lower in ("%", "pct", "percent", "pic50", "pki", "pec50", "pkd", "pac50", "pgi50", "pkb", "raw"):
-        arr = np.asarray(activity, dtype=np.float64)
-        if not np.all(np.isfinite(arr)):
-            raise ValueError("Error! Input Activity must be finite numbers!")
-        return [float(v) for v in arr]
-
-    raise ValueError(
-        f"Unsupported units={units!r}. Expected 'nM', 'uM'/'µM', 'mM', '%', "
-        "'pIC50', 'pKi', 'pEC50', 'pKd', 'pAC50', 'pGI50', 'pKb', or 'raw'."
-    )
 
 
 def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):

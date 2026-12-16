@@ -15,8 +15,14 @@ from typing import Optional, Union, Any
 from PIL import Image
 from collections import defaultdict
 from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
-from pharmacophore._utils import import_marimo, json_for_script, resolve_color_palette, rgb_to_hex
-from pharmacophore import Pharmacophore
+from pharmacophore._utils import (
+    coincident_feature_wedges,
+    import_marimo,
+    json_for_script,
+    resolve_color_palette,
+    rgb_to_hex,
+)
+from pharmacophore.pharmacophore import Pharmacophore
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdFingerprintGenerator
 from rdkit.Chem.Draw import rdMolDraw2D, SimilarityMaps
@@ -706,26 +712,13 @@ def _build_view_feature_specs(feats: list, colors: dict) -> list[dict]:
     Build sphere/wedge parameters and screen-space label offsets for View rendering. If atom belongs to multiple types,
     split sphere into equal wedges with vertically stacked screenOffset labels.
     """
-    coord_groups: dict[tuple[float, float, float], list[int]] = {}
-    for idx, feat in enumerate(feats):
-        key = (round(float(feat[2]), 3), round(float(feat[3]), 3), round(float(feat[4]), 3))
-        coord_groups.setdefault(key, []).append(idx)
+    wedges = coincident_feature_wedges(feats)
 
     specs: list[dict] = []
-    for idx, feat in enumerate(feats):
+    for feat, (rank, k, phi0, phi1) in zip(feats, wedges):
         label = str(feat[0])
         x, y, z = float(feat[2]), float(feat[3]), float(feat[4])
-        key = (round(x, 3), round(y, 3), round(z, 3))
-        group = coord_groups[key]
-        k = len(group)
-        if k == 1:
-            phi0, phi1 = None, None
-            offset_y = 0
-        else:
-            rank = group.index(idx)
-            phi0 = 2.0 * math.pi * rank / k
-            phi1 = 2.0 * math.pi * (rank + 1) / k
-            offset_y = int(round((rank - 0.5 * (k - 1)) * 26))
+        offset_y = 0 if k == 1 else int(round((rank - 0.5 * (k - 1)) * 26))
 
         raw_color = colors.get(label)
         if raw_color is None:

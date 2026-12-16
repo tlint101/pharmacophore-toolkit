@@ -54,16 +54,20 @@ from pharmacophore.constants import (
     WATER_RESIDUES,
 )
 from pharmacophore._utils import (
+    coincident_feature_wedges,
     color_convert,
+    extract_mol_name,
     format_pymol_split_spheres_block,
     import_marimo,
     is_hbond_acceptor_nitrogen,
     json_for_script,
     pymol_resi_expr,
     resolve_color_palette,
+    resolve_mol_index,
     resolve_pml_output_paths,
     rgb_to_hex as _rgb_to_hex,
     sanitize_pymol_name,
+    strip_hs_with_index_map,
 )
 
 _POS_CHARGED_N_QUERY = Chem.MolFromSmarts("[#7;+;!$([N+]([O-]))]")
@@ -191,10 +195,9 @@ class PLI:
             pocket_res = self._extract_pocket_residues(
                 mol_no_h, validate_alignment=single_ligand
             )
-            prop_name = mol_full.GetProp("_Name").strip() if mol_full.HasProp("_Name") else ""
             entries.append(
                 {
-                    "name": prop_name or f"Mol_{idx}",
+                    "name": extract_mol_name(mol_full, fallback=f"Mol_{idx}"),
                     "ligand": mol_full,
                     "ligand_no_h": mol_no_h,
                     "full_to_heavy_idx": f2h,
@@ -214,20 +217,13 @@ class PLI:
 
     def _resolve_ligand_index(self, mol: Union[int, str] = 0) -> int:
         """Resolve a 0-based index or molecule name into a validated ligand entry index."""
-        n_ligs = len(self._ligand_entries)
-        if isinstance(mol, int) and not isinstance(mol, bool):
-            idx = mol if mol >= 0 else n_ligs + mol
-            if idx < 0 or idx >= n_ligs:
-                raise IndexError(f"mol={mol} out of range for {n_ligs} loaded ligand(s).")
-            return idx
-        if isinstance(mol, str):
-            if mol in self.mol_names:
-                return self.mol_names.index(mol)
-            lower_map = {name.lower(): i for i, name in enumerate(self.mol_names)}
-            if mol.lower() in lower_map:
-                return lower_map[mol.lower()]
-            raise KeyError(f"Ligand {mol!r} not found. Available ligands: {self.mol_names}")
-        raise TypeError("mol must be a 0-based integer index or a molecule name string.")
+        return resolve_mol_index(
+            mol,
+            self.mol_names,
+            allow_negative=True,
+            not_found_exc=KeyError,
+            label="Ligand",
+        )
 
     def _select_ligand(self, mol: Union[int, str] = 0) -> int:
         """Bind active single-ligand attributes and reset cached contact state when switching ligands."""
@@ -4483,20 +4479,15 @@ def _write_single_pli_pml(
 
         if include_pharmacophore:
             feats = pli._records_to_pharmacophore()
-            coord_groups: dict[tuple[float, float, float], list[int]] = {}
-            for idx, (_, _, x, y, z) in enumerate(feats):
-                key = (round(float(x), 3), round(float(y), 3), round(float(z), 3))
-                coord_groups.setdefault(key, []).append(idx)
+            wedges = coincident_feature_wedges(feats)
 
             pharm_counts: dict[str, int] = {}
             split_specs = []
-            for idx, (fam, _, x, y, z) in enumerate(feats):
+            for (fam, _, x, y, z), (_, group_size, phi0, phi1) in zip(feats, wedges):
                 pharm_counts[fam] = pharm_counts.get(fam, 0) + 1
                 fam_obj = sanitize_pymol_name(str(fam), fallback="Feature")
                 obj_name = f"{mol_prefix}_pli_pharm_{fam_obj}_{pharm_counts[fam]}"
-                key = (round(float(x), 3), round(float(y), 3), round(float(z), 3))
-                group = coord_groups[key]
-                if len(group) == 1:
+                if group_size == 1:
                     fam_color = pharm_color_names.get(
                         fam, sanitize_pymol_name(str(fam).lower(), fallback="feature")
                     )
@@ -4507,10 +4498,6 @@ def _write_single_pli_pml(
                     f.write(f"set sphere_scale, {sphere_size}, {obj_name}\n")
                     f.write(f"set sphere_transparency, 0.25, {obj_name}\n\n")
                 else:
-                    rank = group.index(idx)
-                    k = len(group)
-                    phi0 = 2.0 * math.pi * rank / k
-                    phi1 = 2.0 * math.pi * (rank + 1) / k
                     rgb = tuple(FEATURE_COLORS.get(fam, (0.5, 0.5, 0.5)))
                     split_specs.append((obj_name, float(x), float(y), float(z), rgb, phi0, phi1))
                 group_members.append(obj_name)
@@ -5235,22 +5222,7 @@ def _build_heavy_atom_map(mol: Chem.Mol) -> tuple[Chem.Mol, dict[int, int], dict
     Create a heavy-atom-only copy of mol (removing explicit hydrogens) and return bidirectional atom index maps.
     :return: (mol_no_h, full_to_heavy_idx, heavy_to_full_idx)
     """
-    tagged = Chem.Mol(mol)
-    for atom in tagged.GetAtoms():
-        atom.SetIntProp("_pli_full_idx", atom.GetIdx())
-
-    mol_no_h = Chem.RemoveHs(tagged)
-    full_to_heavy: dict[int, int] = {}
-    heavy_to_full: dict[int, int] = {}
-
-    for atom in mol_no_h.GetAtoms():
-        full_idx = atom.GetIntProp("_pli_full_idx")
-        heavy_idx = atom.GetIdx()
-        full_to_heavy[full_idx] = heavy_idx
-        heavy_to_full[heavy_idx] = full_idx
-        atom.ClearProp("_pli_full_idx")
-
-    return mol_no_h, full_to_heavy, heavy_to_full
+    return strip_hs_with_index_map(mol)
 
 
 def _format_poseview_label(
