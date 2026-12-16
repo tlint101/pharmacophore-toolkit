@@ -66,6 +66,147 @@ def _parse_smiles_or_raise(smi, row_idx: int, col_name: str) -> Chem.Mol:
     return mol
 
 
+def _disambiguate_row_names(raw_names: list[str]) -> list[str]:
+    """Return unique display names for rows, preserving non-colliding names unchanged."""
+    counts: dict[str, int] = {}
+    for name in raw_names:
+        counts[name] = counts.get(name, 0) + 1
+    if all(c == 1 for c in counts.values()):
+        return list(raw_names)
+
+    used: set[str] = {name for name, c in counts.items() if c == 1}
+    next_idx: dict[str, int] = {}
+    out: list[str] = []
+    for name in raw_names:
+        if counts[name] == 1:
+            out.append(name)
+            continue
+        k = next_idx.get(name, 1)
+        candidate = f"{name}_{k}"
+        while candidate in used:
+            k += 1
+            candidate = f"{name}_{k}"
+        next_idx[name] = k + 1
+        used.add(candidate)
+        out.append(candidate)
+    return out
+
+
+def _save_rdkit_grid_image(img, savepath: Union[str, os.PathLike], is_svg: bool = False) -> None:
+    """Write an RDKit grid image (PIL Image, IPython Image/SVG, or SVG string) to ``savepath``."""
+    save_str = os.fspath(savepath)
+    parent = os.path.dirname(save_str)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if is_svg:
+        with open(save_str, "w") as f:
+            f.write(img.data if hasattr(img, "data") else str(img))
+    elif hasattr(img, "save"):
+        img.save(save_str)
+    elif hasattr(img, "data"):
+        data = img.data
+        mode = "w" if isinstance(data, str) else "wb"
+        with open(save_str, mode) as f:
+            f.write(data)
+    else:
+        raise TypeError(f"Unsupported RDKit image object of type {type(img).__name__}.")
+
+
+def _validate_window(window) -> tuple[int, int]:
+    """Validate a ``(width, height)`` 3D viewer window tuple of two positive integers."""
+    if not isinstance(window, (tuple, list)) or len(window) != 2:
+        raise ValueError(f"window must be a 2-tuple of positive integers, got {window!r}.")
+    dims: list[int] = []
+    for dim in window:
+        if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or int(dim) <= 0:
+            raise ValueError(f"window dimensions must be positive integers (got {window!r}).")
+        dims.append(int(dim))
+    return dims[0], dims[1]
+
+
+_CLIFF_PYMOL_COLORS: dict[str, tuple[str, tuple[float, float, float]]] = {
+    "Hydrophobic": ("Hydrophob", (46 / 255.0, 204 / 255.0, 113 / 255.0)),
+    "Donor": ("HDonor", (33 / 255.0, 150 / 255.0, 243 / 255.0)),
+    "Acceptor": ("HAcceptor", (244 / 255.0, 67 / 255.0, 54 / 255.0)),
+    "Dual": ("DualH", (1.0, 0.0, 1.0)),
+    "Other": ("Other", (127 / 255.0, 140 / 255.0, 141 / 255.0)),
+    "Aromatic": ("Aromatic", (255 / 255.0, 235 / 255.0, 59 / 255.0)),
+}
+
+_CLIFF_3DMOL_COLORS: dict[str, str] = {
+    "Dual": "magenta",
+    "Donor": "blue",
+    "Acceptor": "red",
+    "Hydrophobic": "#2ecc71",
+    "Other": "#7f8c8d",
+    "Aromatic": "gold",
+}
+
+
+def _classify_cliff_features(
+    mol: Chem.Mol,
+    diff_indices: list[int],
+) -> tuple[list[dict], list[dict]]:
+    """
+    Classify non-MCS activity-cliff aromatic rings and heavy-atom pins for 3D viewers and PyMOL.
+
+    Returns ``(aromatic_rings, atom_pins)`` where each ring entry has ``ring_idx`` and ``centroid``
+    and each atom pin has ``index``, ``role`` (``'Dual'``, ``'Donor'``, ``'Acceptor'``,
+    ``'Hydrophobic'``, or ``'Other'``), ``pos``, and ``in_aromatic_ring``.
+    """
+    conf = mol.GetConformer()
+    diff_set = set(diff_indices)
+
+    aromatic_rings: list[dict] = []
+    aromatic_atom_indices: set[int] = set()
+    for ring_idx, ring in enumerate(mol.GetRingInfo().AtomRings()):
+        if all(mol.GetAtomWithIdx(idx).GetIsAromatic() for idx in ring):
+            if any(idx in diff_set for idx in ring):
+                coords = [conf.GetAtomPosition(idx) for idx in ring]
+                centroid = np.mean(coords, axis=0)
+                aromatic_rings.append(
+                    {
+                        "ring_idx": ring_idx,
+                        "centroid": (float(centroid[0]), float(centroid[1]), float(centroid[2])),
+                    }
+                )
+                aromatic_atom_indices.update(ring)
+
+    atom_pins: list[dict] = []
+    for idx in diff_indices:
+        atom = mol.GetAtomWithIdx(idx)
+        symbol = atom.GetSymbol()
+        if symbol == "H":
+            continue
+
+        donor, acceptor = _cliff_atom_roles(atom)
+        role: Optional[str] = None
+        if donor and acceptor:
+            role = "Dual"
+        elif donor:
+            role = "Donor"
+        elif acceptor:
+            role = "Acceptor"
+        elif idx not in aromatic_atom_indices:
+            if symbol in ("C", "F", "Cl", "Br", "I") and not atom.GetIsAromatic():
+                role = "Hydrophobic"
+            else:
+                role = "Other"
+
+        if role is not None:
+            pos = conf.GetAtomPosition(idx)
+            atom_pins.append(
+                {
+                    "index": int(idx),
+                    "role": role,
+                    "pos": (float(pos.x), float(pos.y), float(pos.z)),
+                    "in_aromatic_ring": idx in aromatic_atom_indices,
+                }
+            )
+
+    return aromatic_rings, atom_pins
+
+
 def _resolve_name_col(data: pd.DataFrame, name_col: Optional[str] = None) -> Optional[str]:
     """Return the compound-identifier column name in ``data``, or ``None`` if unavailable."""
     if name_col is not None:
@@ -106,6 +247,7 @@ class SAR:
         self.atom_difference = None
         self.mols: Optional[list[Chem.Mol]] = None
         self._mcs_mol: Optional[Chem.Mol] = None
+        self._protein_pdb_data: Optional[str] = None
         self.sali_df: Optional[pd.DataFrame] = None
         self._sali_metric: Optional[str] = None
         self.smi_col = smi_col
@@ -133,6 +275,17 @@ class SAR:
         if "name" in self.data.columns:
             return "name"
         return None
+
+    def _raw_row_mol_names(self) -> list[str]:
+        """Return raw compound labels for ``self.data`` rows before duplicate disambiguation."""
+        id_col = self._active_name_col()
+        if id_col is not None:
+            return [str(v) for v in self.data[id_col].tolist()]
+        return [f"Mol_{k}" for k in range(len(self.data))]
+
+    def _row_mol_names(self) -> list[str]:
+        """Return deterministic unique compound labels for ``self.data`` rows."""
+        return _disambiguate_row_names(self._raw_row_mol_names())
 
     def calc_LiPE(self, smi_col: Optional[str] = None, act_col: Optional[str] = None):
         """
@@ -212,11 +365,7 @@ class SAR:
         ]
         fp_list = [_calculate_fingerprint(mol, fp_type=type, radius=radius, fpSize=bits) for mol in mol_list]
 
-        id_col = self._active_name_col()
-        if id_col is not None:
-            mol_names = [str(v) for v in data[id_col].tolist()]
-        else:
-            mol_names = [f"Mol_{k}" for k in range(len(data))]
+        mol_names = self._row_mol_names()
 
         col_prefix, metric = _resolve_assay_metric(assay=assay, units=self.units)
 
@@ -251,6 +400,8 @@ class SAR:
         if not sal_df.empty:
             sal_df = sal_df.sort_values("SALI", ascending=False).reset_index(drop=True)
 
+        sal_df.attrs["potency_metric"] = metric
+        sal_df.attrs["units"] = self.units
         self.sali_df = sal_df
         self._sali_metric = metric
         return sal_df
@@ -283,27 +434,46 @@ class SAR:
         :return:
             RDKit grid image (PIL image or SVG object) with non-MCS substituent atoms highlighted.
         """
-        # extract smi and convert to RDKit object
-        if smi_list is None:
+        using_data_smiles = smi_list is None
+        if using_data_smiles:
             smi_col = self.smi_col
-            smi_list = self.data[smi_col].tolist()
-        mol_list = [Chem.MolFromSmiles(smi) for smi in smi_list]
+            smiles_seq = self.data[smi_col].tolist()
+        else:
+            smi_col = "smi_list"
+            smiles_seq = list(smi_list)
 
-        # checks
-        if len(mol_list) == 0:
+        if len(smiles_seq) == 0:
             raise ValueError("No valid molecules found from provided SMILES")
+
+        mol_list = [
+            _parse_smiles_or_raise(smi, row_idx, smi_col)
+            for row_idx, smi in enumerate(smiles_seq)
+        ]
+
+        if legend is None:
+            id_col = self._active_name_col() if using_data_smiles else None
+            if id_col is not None:
+                resolved_legend = [str(v) for v in self.data[id_col].tolist()]
+            else:
+                resolved_legend = [f"Molecule {i + 1}" for i in range(len(mol_list))]
+        else:
+            resolved_legend = [str(v) for v in legend]
 
         # if only one molecule, handle specially (can't find MCS)
         if len(mol_list) == 1:
             print("Only one molecule provided, no MCS can be calculated.")
+            self._mcs_mol = None
+            self.atom_difference = [[]]
+            rdDepictor.Compute2DCoords(mol_list[0])
             img = Draw.MolsToGridImage(
                 mol_list,
                 molsPerRow=1,
-                subImgSize=(400, 400),
-                legends=[f"Molecule {i + 1}" for i in range(len(mol_list))]
+                subImgSize=subsize,
+                legends=resolved_legend,
+                useSVG=SVG,
             )
             if savepath:
-                img.save(savepath)
+                _save_rdkit_grid_image(img, savepath, is_svg=SVG)
             return img
 
         # find mcs and create RDKit object
@@ -334,13 +504,6 @@ class SAR:
         # save for view
         self.atom_difference = atom_difference
 
-        if legend is None:
-            id_col = self._active_name_col()
-            if id_col is not None:
-                legend = [str(v) for v in self.data[id_col].tolist()]
-            else:
-                raise KeyError("Cannot find 'name' (or configured name_col) column. No legend set!")
-
         if highlight_color is None:
             highlight_colors = None
         else:
@@ -357,7 +520,7 @@ class SAR:
             mols=mol_list,
             molsPerRow=ncols,
             subImgSize=subsize,
-            legends=legend,
+            legends=resolved_legend,
             highlightAtomLists=atom_difference,
             highlightAtomColors=highlight_colors,
             drawOptions=opts,
@@ -365,15 +528,7 @@ class SAR:
         )
 
         if savepath:
-            if SVG:
-                with open(savepath, "w") as f:
-                    f.write(img.data if hasattr(img, "data") else str(img))
-            else:
-                if hasattr(img, "save"):
-                    img.save(savepath)
-                else:
-                    with open(savepath, "wb") as f:
-                        f.write(img.data)
+            _save_rdkit_grid_image(img, savepath, is_svg=SVG)
 
         return img
 
@@ -467,6 +622,47 @@ class SAR:
             resolved.append(f"Mol_{i}")
         return resolved
 
+    def _validate_3d_cliff_mols(
+        self,
+        mols: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]],
+        *,
+        allow_none: bool = False,
+        caller: str = "view_cliffs",
+    ) -> list[Chem.Mol]:
+        """Validate 3D molecule inputs and prior ``highlight_cliffs()`` state for 3D cliff methods."""
+        if mols is None:
+            if allow_none:
+                if self.mols is None:
+                    raise ValueError("No molecules available. Pass mols or call view_cliffs() first.")
+                mol_list = list(self.mols)
+            else:
+                raise ValueError("No valid RDKit molecules given!")
+        elif isinstance(mols, Chem.Mol):
+            mol_list = [mols]
+        elif isinstance(mols, (list, tuple)):
+            if not mols:
+                raise ValueError("mols sequence cannot be empty.")
+            for idx, m in enumerate(mols):
+                if not isinstance(m, Chem.Mol):
+                    raise TypeError(f"Expected RDKit Chem.Mol at mols[{idx}], got {type(m).__name__}.")
+            mol_list = list(mols)
+        else:
+            suffix = ", or None." if allow_none else "."
+            raise TypeError(f"mols must be an RDKit Chem.Mol, a sequence of Chem.Mol objects{suffix}")
+
+        if self._mcs_mol is None and self.atom_difference is None:
+            raise ValueError(
+                f"No activity-cliff atom differences found. Call highlight_cliffs() before {caller}()."
+            )
+
+        for idx, m in enumerate(mol_list):
+            if m.GetNumConformers() == 0:
+                raise ValueError(
+                    f"Molecule at index {idx} has no 3D conformer. Embed or load 3D coordinates before {caller}()."
+                )
+
+        return mol_list
+
     def output_cliffs(
         self,
         mols: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]] = None,
@@ -480,6 +676,7 @@ class SAR:
         (writing ``<dir>/<mol_name>_cliffs.pml``). For multiple molecules, ``savepath`` must be an
         output directory and writes ``<mol_name>_cliffs.pml`` per molecule with molecule-prefixed
         PyMOL object and group names.
+
         :param mols: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]]
             Single 3D RDKit ``Chem.Mol``, sequence of ``Chem.Mol`` objects, or ``None`` to use the
             molecules previously passed to ``view_cliffs()``.
@@ -490,32 +687,7 @@ class SAR:
         :return: Union[str, list[str]]
             Written ``.pml`` path for a single molecule, or list of written paths for multiple molecules.
         """
-        if mols is None:
-            if self.mols is None:
-                raise ValueError("No molecules available. Pass mols or call view_cliffs() first.")
-            mol_list = list(self.mols)
-        elif isinstance(mols, Chem.Mol):
-            mol_list = [mols]
-        elif isinstance(mols, (list, tuple)):
-            if not mols:
-                raise ValueError("mols sequence cannot be empty.")
-            for idx, m in enumerate(mols):
-                if not isinstance(m, Chem.Mol):
-                    raise TypeError(f"Expected RDKit Chem.Mol at mols[{idx}], got {type(m).__name__}.")
-            mol_list = list(mols)
-        else:
-            raise TypeError("mols must be an RDKit Chem.Mol, a sequence of Chem.Mol objects, or None.")
-
-        if self._mcs_mol is None and self.atom_difference is None:
-            raise ValueError(
-                "No activity-cliff atom differences found. Call highlight_cliffs() before output_cliffs()."
-            )
-
-        for idx, m in enumerate(mol_list):
-            if m.GetNumConformers() == 0:
-                raise ValueError(
-                    f"Molecule at index {idx} has no 3D conformer. Embed or load 3D coordinates before output_cliffs()."
-                )
+        mol_list = self._validate_3d_cliff_mols(mols, allow_none=True, caller="output_cliffs")
 
         names = self._resolve_mol_names(mol_list, mol_names=mol_names)
         out_paths, safe_names = resolve_pml_output_paths(savepath, names, suffix="cliffs")
@@ -542,6 +714,7 @@ class SAR:
         """
         View the activity cliffs of molecules in py3Dmol, in either a Jupyter or Marimo notebook. Only atoms not found
         using Maximum Common Substructure (MCS) will be highlighted.
+
         :param mols: Union[Chem.Mol, list[Chem.Mol]]
             RDKit molecule object for rendering. Should be the same as the smiles given as the pd.DataFrame input when
             initializing SAR.
@@ -553,12 +726,18 @@ class SAR:
             Set the prefix for the saved image. Only works for Marimo notebooks.
         :return:
         """
-        if mols is None:
-            raise ValueError(f"No valid RDKit molecules given!")
+        mol_list = self._validate_3d_cliff_mols(mols, allow_none=False, caller="view_cliffs")
+        validated_window = _validate_window(window)
 
-        self.mols = [mols] if isinstance(mols, Chem.Mol) else mols
-        self.window = window
+        protein_pdb_data: Optional[str] = None
+        if protein_path:
+            with open(protein_path, "r") as f:
+                protein_pdb_data = f.read()
+
+        self.mols = mol_list
+        self.window = validated_window
         self.protein_path = protein_path
+        self._protein_pdb_data = protein_pdb_data
 
         if self.type == "jupyter":
             return self._jupyter_cliffs()
@@ -590,69 +769,26 @@ class SAR:
             )
 
         diff_indices = self._diff_indices_for_mol(mol, mol_idx=mol_idx)
+        aromatic_rings, atom_pins = _classify_cliff_features(mol, diff_indices)
 
-        # track aromatic atoms
-        spheres = []
-        aromatic_atom_indices = set()
-        ring_info = mol.GetRingInfo()
-        for ring in ring_info.AtomRings():
-            # check if aromatic atom not in MCS
-            if all(mol.GetAtomWithIdx(idx).GetIsAromatic() for idx in ring):
-                if any(idx in diff_indices for idx in ring):
-                    # calculate centroid
-                    conf = mol.GetConformer()
-                    coords = [conf.GetAtomPosition(idx) for idx in ring]
-                    centroid = np.mean(coords, axis=0)
-
-                    # add sphere
-                    spheres.append({
-                        'center': {'x': float(centroid[0]), 'y': float(centroid[1]), 'z': float(centroid[2])},
-                        'radius': 0.6,
-                        'color': 'gold',
-                        'opacity': 1.0
-                    })
-                    # tag aromatic atoms
-                    for idx in ring: aromatic_atom_indices.add(idx)
-
-        # track other atoms
-        atoms = []
-        for idx in diff_indices:
-            atom = mol.GetAtomWithIdx(idx)
-            symbol = atom.GetSymbol()
-            if symbol == 'H':
-                continue
-
-            # tag donor/acceptor
-            donor, acceptor = _cliff_atom_roles(atom)
-
-            # set color var
-            color = None
-            # donor/acceptor colorscheme
-            if donor and acceptor:
-                color = 'magenta'
-            elif donor:
-                color = 'blue'
-            elif acceptor:
-                color = 'red'
-
-            # hydrophobic colorscheme
-            elif idx not in aromatic_atom_indices:
-                if symbol in ['C', 'F', 'Cl', 'Br', 'I'] and not atom.GetIsAromatic():
-                    # only use 'C' if halogens are going to be acceptors
-                    # if symbol == 'C':
-                    color = '#2ecc71'
-                else:
-                    color = '#7f8c8d'
-
-            # collect style
-            if color:
-                atoms.append({
-                    'index': idx,
-                    'color': color,
-                    'opacity': 0.7,
-                    'radius': 0.7 if idx in aromatic_atom_indices else 1.0
-                })
-
+        spheres = [
+            {
+                "center": {"x": ring["centroid"][0], "y": ring["centroid"][1], "z": ring["centroid"][2]},
+                "radius": 0.6,
+                "color": _CLIFF_3DMOL_COLORS["Aromatic"],
+                "opacity": 1.0,
+            }
+            for ring in aromatic_rings
+        ]
+        atoms = [
+            {
+                "index": pin["index"],
+                "color": _CLIFF_3DMOL_COLORS[pin["role"]],
+                "opacity": 0.7,
+                "radius": 0.7 if pin["in_aromatic_ring"] else 1.0,
+            }
+            for pin in atom_pins
+        ]
         return spheres, atoms
 
     def _render_cliffs(self, index):
@@ -665,12 +801,14 @@ class SAR:
         viewer = py3Dmol.view(width=self.window[0], height=self.window[1])
         viewer.setBackgroundColor("white")
 
-        # set protein
-        if self.protein_path:
-            with open(self.protein_path, 'r') as f:
+        # set protein (using cached PDB data loaded once in view_cliffs)
+        pdb_data = self._protein_pdb_data
+        if pdb_data is None and self.protein_path:
+            with open(self.protein_path, "r") as f:
                 pdb_data = f.read()
+            self._protein_pdb_data = pdb_data
+        if pdb_data:
             viewer.addModel(pdb_data, "pdb")
-            # protein style
             viewer.setStyle({'model': -1}, {'cartoon': {'color': 'lightgray', 'opacity': 0.6},
                                             'line': {'color': 'lightgray', 'opacity': 0.3}})
 
@@ -704,15 +842,15 @@ class SAR:
             data.append({
                 "name": f"Molecule {i + 1}",
                 "mol": Chem.MolToMolBlock(mol),
-                "pdb": Chem.MolToPDBBlock(mol),
                 "spheres": spheres,
                 "atoms": atoms,
             })
 
-        protein = None
-        if self.protein_path:
-            with open(self.protein_path, 'r') as f:
+        protein = self._protein_pdb_data
+        if protein is None and self.protein_path:
+            with open(self.protein_path, "r") as f:
                 protein = f.read()
+            self._protein_pdb_data = protein
 
         width, height = self.window
         toolbar_html = marimo_standard_toolbar_html(hide_selector=False)
@@ -775,6 +913,7 @@ class SAR:
         """
         Render a 2D radial activity-cliff neighborhood wheel around a focus compound directly
         from the pairwise SALI table computed by :meth:`get_sali`.
+
         :param mol: Union[int, str]
             0-based row index or compound name string identifying the central focus molecule.
         :param sali_df: Optional[pd.DataFrame]
@@ -815,25 +954,36 @@ class SAR:
         col_1, col_2 = _find_sali_potency_cols(table)
         col_prefix = col_1[:-2]
         matched_metric = _match_assay_metric(col_prefix)
+        attr_metric = table.attrs.get("potency_metric")
+        attr_units = table.attrs.get("units")
         if matched_metric is not None:
             potency_metric = matched_metric
+        elif isinstance(attr_metric, str) and attr_metric.strip():
+            potency_metric = attr_metric.strip()
+        elif col_prefix.strip().lower() not in ("activity", "value", "potency"):
+            potency_metric = col_prefix.strip()
         elif sali_df is None and self._sali_metric is not None:
             potency_metric = self._sali_metric
         else:
-            potency_metric = _infer_potency_metric(self.units, self.act_col, self.data)
+            potency_metric = _infer_potency_metric(
+                attr_units if isinstance(attr_units, str) else self.units,
+                self.act_col,
+                self.data,
+            )
 
         # Resolve focus compound name from integer row index or string name
-        id_col = self._active_name_col()
         if isinstance(mol, str):
             focus_query = mol
         else:
-            row_names = (
-                [str(v) for v in self.data[id_col].tolist()]
-                if id_col is not None
-                else [f"Mol_{i}" for i in range(len(self.data))]
-            )
+            row_names = self._row_mol_names()
             idx = resolve_mol_index(mol, row_names, allow_negative=False, label="Molecule")
             focus_query = row_names[idx]
+            if sali_df is not None and {"mol_1", "mol_2"}.issubset(table.columns):
+                raw_names = self._raw_row_mol_names()
+                if focus_query != raw_names[idx]:
+                    table_names = set(table["mol_1"].astype(str)).union(table["mol_2"].astype(str))
+                    if focus_query not in table_names and raw_names[idx] in table_names:
+                        focus_query = raw_names[idx]
 
         return _render_cliff_wheel_from_sali(
             sali_df=table,
@@ -1050,25 +1200,30 @@ def _mathtext_rc_for_active_font() -> dict:
     }
 
 
-def _render_cliff_wheel_from_sali(
+def _coerce_finite_float(value, field_name: str, row_label: str) -> float:
+    """Coerce a scalar table entry to a finite float, rejecting booleans and NaN/Inf."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Invalid boolean value in column {field_name!r} for {row_label}: {value!r}.")
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric value in column {field_name!r} for {row_label}: {value!r}.") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"Non-finite value in column {field_name!r} for {row_label}: {value!r}.")
+    return out
+
+
+def _extract_cliff_wheel_neighbors(
     sali_df: pd.DataFrame,
     focus_name: str,
     col_1: str,
     col_2: str,
-    potency_metric: str = "pIC50",
-    top_n: int = 10,
-    highlight_diff: bool = True,
-    gain_color: str = "#5A9BD0",
-    loss_color: str = "#D96B62",
-    title: Optional[str] = "Activity Cliff",
-    figsize: tuple[float, float] = (8.0, 6.9),
-    dpi: int = 300,
-    savefig: Optional[Union[str, os.PathLike]] = None,
-    show: bool = True,
-):
-    """Render a 2D radial SALI activity-cliff wheel directly from a pairwise ``sali_df``."""
-    if top_n < 1:
-        raise ValueError("top_n must be >= 1.")
+    top_n: int,
+) -> tuple[str, str, float, list[tuple[float, float, float, float, str, str]]]:
+    """Validate ``sali_df`` and return ``(resolved_focus, focus_smi, focus_act, selected_neighbors)``."""
+    if isinstance(top_n, bool) or not isinstance(top_n, (int, np.integer)) or int(top_n) < 1:
+        raise ValueError("top_n must be a positive integer (>= 1).")
+    top_n_int = int(top_n)
 
     required = {"mol_1", "mol_2", "tanimoto", "SALI", "smiles_1", "smiles_2", col_1, col_2}
     missing = required - set(sali_df.columns)
@@ -1088,46 +1243,72 @@ def _render_cliff_wheel_from_sali(
             raise ValueError(f"Focus compound {focus_name!r} not found in sali_df. Available: {available}")
         resolved_focus = ci_matches[0]
 
-    mask1 = m1_series == resolved_focus
-    mask2 = m2_series == resolved_focus
-    sub = sali_df[mask1 | mask2]
+    sub = sali_df[(m1_series == resolved_focus) | (m2_series == resolved_focus)]
     if sub.empty:
         raise ValueError(f"No neighbor pairs found for focus compound {resolved_focus!r} in sali_df.")
 
     focus_smi: Optional[str] = None
     focus_act: Optional[float] = None
-    neighbors = []
-    for _, row in sub.iterrows():
-        if str(row["mol_1"]) == resolved_focus:
-            f_smi, f_act = str(row["smiles_1"]), float(row[col_1])
-            n_name, n_smi, n_act = str(row["mol_2"]), str(row["smiles_2"]), float(row[col_2])
+    neighbors: list[tuple[float, float, float, float, str, str]] = []
+    for row_idx, row in sub.iterrows():
+        m1 = str(row["mol_1"])
+        m2 = str(row["mol_2"])
+        if m1 == resolved_focus and m2 == resolved_focus:
+            raise ValueError(
+                f"sali_df contains a self-pair row for focus compound {resolved_focus!r} (row {row_idx})."
+            )
+        row_label = f"row {row_idx} ({m1!r} vs {m2!r})"
+
+        if m1 == resolved_focus:
+            raw_f_smi, raw_f_act, f_col = row["smiles_1"], row[col_1], col_1
+            n_name, raw_n_smi, raw_n_act, n_col = m2, row["smiles_2"], row[col_2], col_2
         else:
-            f_smi, f_act = str(row["smiles_2"]), float(row[col_2])
-            n_name, n_smi, n_act = str(row["mol_1"]), str(row["smiles_1"]), float(row[col_1])
+            raw_f_smi, raw_f_act, f_col = row["smiles_2"], row[col_2], col_2
+            n_name, raw_n_smi, raw_n_act, n_col = m1, row["smiles_1"], row[col_1], col_1
+
+        if not isinstance(raw_f_smi, str) or not raw_f_smi.strip():
+            raise ValueError(f"Invalid focus SMILES for {resolved_focus!r} at {row_label}: {raw_f_smi!r}.")
+        if not isinstance(raw_n_smi, str) or not raw_n_smi.strip():
+            raise ValueError(f"Invalid neighbor SMILES for {n_name!r} at {row_label}: {raw_n_smi!r}.")
+
+        f_act = _coerce_finite_float(raw_f_act, f_col, row_label)
+        n_act = _coerce_finite_float(raw_n_act, n_col, row_label)
+        sim = _coerce_finite_float(row["tanimoto"], "tanimoto", row_label)
+        sali_mag = abs(_coerce_finite_float(row["SALI"], "SALI", row_label))
 
         if focus_smi is None:
-            focus_smi = f_smi
+            focus_smi = raw_f_smi
             focus_act = f_act
+        else:
+            if raw_f_smi != focus_smi:
+                raise ValueError(
+                    f"Inconsistent SMILES for focus compound {resolved_focus!r} in sali_df: "
+                    f"{focus_smi!r} vs {raw_f_smi!r}."
+                )
+            if not math.isclose(f_act, focus_act, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError(
+                    f"Inconsistent potency for focus compound {resolved_focus!r} in sali_df: "
+                    f"{focus_act!r} vs {f_act!r}."
+                )
 
-        sim = float(row["tanimoto"])
-        sali_mag = abs(float(row["SALI"]))
         delta = n_act - f_act
         if abs(delta) <= 1e-12:
             signed_sali = 0.0
         else:
             signed_sali = sali_mag if delta > 0 else -sali_mag
-        neighbors.append((sali_mag, signed_sali, delta, sim, n_name, n_smi))
+        neighbors.append((sali_mag, signed_sali, delta, sim, n_name, raw_n_smi))
 
     neighbors.sort(key=lambda item: item[0], reverse=True)
-    selected = neighbors[: min(int(top_n), len(neighbors))]
-    k = len(selected)
+    selected = neighbors[: min(top_n_int, len(neighbors))]
+    return resolved_focus, focus_smi, float(focus_act), selected
 
-    focus_raw = Chem.MolFromSmiles(focus_smi)
-    if focus_raw is None:
-        raise ValueError(f"Could not parse SMILES for focus compound {resolved_focus!r}: {focus_smi!r}")
-    focus_mol = Chem.RemoveHs(focus_raw)
-    rdDepictor.Compute2DCoords(focus_mol)
 
+def _build_cliff_wheel_palette(
+    gain_color: str,
+    loss_color: str,
+    selected: list[tuple[float, float, float, float, str, str]],
+) -> dict:
+    """Validate wheel colors and build the diverging colormap, normalization, and highlight tints."""
     try:
         gain_rgb = color_convert(gain_color)
     except ValueError as exc:
@@ -1151,20 +1332,137 @@ def _render_cliff_wheel_from_sali(
             gain_rgb,
         ],
     )
-    gain_hl_rgb = _blend_rgb(gain_rgb, white_rgb, 0.62)
-    loss_hl_rgb = _blend_rgb(loss_rgb, white_rgb, 0.62)
-    neutral_hl_rgb = (0.80, 0.84, 0.88)
 
     def _label_rgb(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
         lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
         return tuple(c * 0.75 for c in rgb) if lum > 0.45 else rgb
 
-    gain_lbl_rgb = _label_rgb(gain_rgb)
-    loss_lbl_rgb = _label_rgb(loss_rgb)
     max_abs = max((abs(item[1]) for item in selected), default=1.0)
     if max_abs < 1e-6:
         max_abs = 1.0
-    norm = mcolors.TwoSlopeNorm(vmin=-max_abs, vcenter=0.0, vmax=max_abs)
+
+    return {
+        "cmap": cmap,
+        "norm": mcolors.TwoSlopeNorm(vmin=-max_abs, vcenter=0.0, vmax=max_abs),
+        "gain_hl_rgb": _blend_rgb(gain_rgb, white_rgb, 0.62),
+        "loss_hl_rgb": _blend_rgb(loss_rgb, white_rgb, 0.62),
+        "neutral_hl_rgb": (0.80, 0.84, 0.88),
+        "gain_lbl_rgb": _label_rgb(gain_rgb),
+        "loss_lbl_rgb": _label_rgb(loss_rgb),
+    }
+
+
+def _prepare_cliff_wheel_neighbor_rgba(
+    focus_mol: Chem.Mol,
+    nbr_name: str,
+    nbr_smi: str,
+    delta: float,
+    highlight_diff: bool,
+    palette: dict,
+) -> np.ndarray:
+    """Align a neighbor molecule onto ``focus_mol``, preserve MCS diff highlights on fallback, and render RGBA."""
+    nbr_raw = Chem.MolFromSmiles(nbr_smi)
+    if nbr_raw is None:
+        raise ValueError(f"Could not parse SMILES for neighbor compound {nbr_name!r}: {nbr_smi!r}")
+    nbr_mol = Chem.RemoveHs(nbr_raw)
+
+    diff_atoms: list[int] = []
+    aligned = False
+    try:
+        mcs = rdFMCS.FindMCS([focus_mol, nbr_mol])
+        if mcs.numAtoms >= 3:
+            mcs_q = Chem.MolFromSmarts(mcs.smartsString)
+            focus_match = focus_mol.GetSubstructMatch(mcs_q) if mcs_q is not None else ()
+            nbr_match = nbr_mol.GetSubstructMatch(mcs_q) if mcs_q is not None else ()
+            if focus_match and nbr_match:
+                if highlight_diff:
+                    mset = set(nbr_match)
+                    diff_atoms = [a.GetIdx() for a in nbr_mol.GetAtoms() if a.GetIdx() not in mset]
+                try:
+                    rdDepictor.GenerateDepictionMatching2DStructure(nbr_mol, focus_mol, refPatt=mcs_q)
+                    aligned = True
+                except Exception:
+                    aligned = False
+    except Exception:
+        aligned = False
+
+    if not aligned:
+        rdDepictor.Compute2DCoords(nbr_mol)
+
+    if delta > 1e-12:
+        hl_rgb = palette["gain_hl_rgb"]
+    elif delta < -1e-12:
+        hl_rgb = palette["loss_hl_rgb"]
+    else:
+        hl_rgb = palette["neutral_hl_rgb"]
+
+    return _draw_mol_rgba(
+        nbr_mol,
+        size=(420, 320),
+        highlight_atoms=diff_atoms if highlight_diff else None,
+        highlight_color=hl_rgb,
+    )
+
+
+def _compute_outer_mol_radius(
+    nbr_rgba: np.ndarray,
+    theta: float,
+    r_mol: float,
+    r_out: float,
+    data_per_px: float,
+) -> float:
+    """Return the radial center distance for an outer molecule with clearance past its dashed connector."""
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    r_dash_end = r_out + 0.135
+    min_inner_r = r_dash_end + 0.065  # 0.065 data-unit breathing gap past dash tip
+    ink_y, ink_x = np.nonzero(nbr_rgba[:, :, 3] > 20)
+    if len(ink_x) == 0:
+        return r_mol
+    img_h, img_w = nbr_rgba.shape[:2]
+    dx = (ink_x - 0.5 * img_w) * data_per_px
+    dy = (0.5 * img_h - ink_y) * data_per_px
+    d_perp = np.abs(-dx * sin_t + dy * cos_t)
+    inward_proj = -(dx * cos_t + dy * sin_t)
+    near_ray = d_perp <= 0.12
+    inward_reach = float(inward_proj[near_ray].max()) if np.any(near_ray) else float(inward_proj.max())
+    return max(r_mol, min_inner_r + max(0.0, inward_reach))
+
+
+def _render_cliff_wheel_from_sali(
+    sali_df: pd.DataFrame,
+    focus_name: str,
+    col_1: str,
+    col_2: str,
+    potency_metric: str = "pIC50",
+    top_n: int = 10,
+    highlight_diff: bool = True,
+    gain_color: str = "#5A9BD0",
+    loss_color: str = "#D96B62",
+    title: Optional[str] = "Activity Cliff",
+    figsize: tuple[float, float] = (8.0, 6.9),
+    dpi: int = 300,
+    savefig: Optional[Union[str, os.PathLike]] = None,
+    show: bool = True,
+):
+    """Render a 2D radial SALI activity-cliff wheel directly from a pairwise ``sali_df``."""
+    resolved_focus, focus_smi, focus_act, selected = _extract_cliff_wheel_neighbors(
+        sali_df=sali_df,
+        focus_name=focus_name,
+        col_1=col_1,
+        col_2=col_2,
+        top_n=top_n,
+    )
+    k = len(selected)
+
+    focus_raw = Chem.MolFromSmiles(focus_smi)
+    if focus_raw is None:
+        raise ValueError(f"Could not parse SMILES for focus compound {resolved_focus!r}: {focus_smi!r}")
+    focus_mol = Chem.RemoveHs(focus_raw)
+    rdDepictor.Compute2DCoords(focus_mol)
+
+    palette = _build_cliff_wheel_palette(gain_color, loss_color, selected)
+    cmap = palette["cmap"]
+    norm = palette["norm"]
 
     metric = potency_metric
     data_w, data_h = 3.68, 3.64  # xlim [-1.84, 1.84], ylim [-1.90, 1.74]
@@ -1175,201 +1473,169 @@ def _render_cliff_wheel_from_sali(
 
     with plt.rc_context(_mathtext_rc_for_active_font()):
         fig = plt.figure(figsize=figsize, dpi=150, facecolor="white")
-        ax = fig.add_axes([0.02, 0.03, 0.79, 0.88])
-        ax.set_aspect("equal")
-        ax.set_xlim(-1.84, 1.84)
-        ax.set_ylim(-1.90, 1.74)
-        ax.axis("off")
+        try:
+            ax = fig.add_axes([0.02, 0.03, 0.79, 0.88])
+            ax.set_aspect("equal")
+            ax.set_xlim(-1.84, 1.84)
+            ax.set_ylim(-1.90, 1.74)
+            ax.axis("off")
 
-        center_bg = mpatches.Circle((0.0, 0.0), 0.46, facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=1.5 * scale, zorder=2)
-        ax.add_patch(center_bg)
-        focus_rgba = _draw_mol_rgba(focus_mol, size=(420, 320))
-        focus_box = AnnotationBbox(
-            OffsetImage(focus_rgba, zoom=0.40 * scale),
-            (0.0, 0.07),
-            frameon=False,
-            zorder=4,
-        )
-        ax.add_artist(focus_box)
-
-        if metric == "%":
-            focus_sub = f"{focus_act:.4g}%"
-        else:
-            focus_sub = f"{_format_potency_label(metric, bold=True)} = {focus_act:.2f}"
-        ax.text(
-            0.0,
-            -0.31,
-            f"{resolved_focus}\n{focus_sub}",
-            ha="center",
-            va="center",
-            fontsize=max(4.0, 8.6 * scale),
-            fontweight="bold",
-            color="#0F172A",
-            zorder=5,
-        )
-
-        r_in = 0.49
-        r_out = 0.96
-        r_mol = 1.42
-        span_deg = 360.0 / k
-        gap_deg = min(2.0, span_deg * 0.07)
-        mol_zoom = (0.35 if k <= 8 else (0.33 if k <= 10 else 0.27)) * scale
-        data_per_px = (mol_zoom / 72.0) / max(in_per_data, 1e-6)
-
-        for idx_pos, (_, signed_disp, delta, sim, nbr_name, nbr_smi) in enumerate(selected):
-            center_deg = 90.0 - idx_pos * span_deg
-            t1 = center_deg - 0.5 * span_deg + 0.5 * gap_deg
-            t2 = center_deg + 0.5 * span_deg - 0.5 * gap_deg
-            rgba = cmap(norm(signed_disp))
-            wedge = mpatches.Wedge(
-                (0.0, 0.0),
-                r_out,
-                t1,
-                t2,
-                width=(r_out - r_in),
-                facecolor=rgba,
-                edgecolor="#FFFFFF",
-                linewidth=max(0.8, 1.6 * scale),
-                zorder=3,
-            )
-            ax.add_patch(wedge)
-
-            theta = math.radians(center_deg)
-            tx = 0.5 * (r_in + r_out) * math.cos(theta)
-            ty = 0.5 * (r_in + r_out) * math.sin(theta)
-            lum = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
-            txt_color = "#FFFFFF" if lum < 0.35 else "#0F172A"
-            short_name = nbr_name if len(nbr_name) <= 14 else nbr_name[:12] + "…"
-            sign_str = "+" if delta >= 0 else ""
-            wedge_lbl = f"{short_name}\nΔ: {sign_str}{delta:.2f}\nS: {sim:.2f}"
-            ax.text(
-                tx,
-                ty,
-                wedge_lbl,
-                ha="center",
-                va="center",
-                fontsize=max(3.0, (7.0 if k <= 10 else 6.2) * scale),
-                fontweight="bold",
-                color=txt_color,
-                zorder=5,
-            )
-
-            nbr_raw = Chem.MolFromSmiles(nbr_smi)
-            if nbr_raw is None:
-                raise ValueError(f"Could not parse SMILES for neighbor compound {nbr_name!r}: {nbr_smi!r}")
-            nbr_mol = Chem.RemoveHs(nbr_raw)
-            diff_atoms: list[int] = []
-            try:
-                mcs = rdFMCS.FindMCS([focus_mol, nbr_mol])
-                if mcs.numAtoms >= 3:
-                    mcs_q = Chem.MolFromSmarts(mcs.smartsString)
-                    focus_match = focus_mol.GetSubstructMatch(mcs_q)
-                    nbr_match = nbr_mol.GetSubstructMatch(mcs_q)
-                    if focus_match and nbr_match:
-                        rdDepictor.GenerateDepictionMatching2DStructure(nbr_mol, focus_mol, refPatt=mcs_q)
-                        if highlight_diff:
-                            mset = set(nbr_match)
-                            diff_atoms = [a.GetIdx() for a in nbr_mol.GetAtoms() if a.GetIdx() not in mset]
-                    else:
-                        rdDepictor.Compute2DCoords(nbr_mol)
-                else:
-                    rdDepictor.Compute2DCoords(nbr_mol)
-            except Exception:
-                rdDepictor.Compute2DCoords(nbr_mol)
-
-            if delta > 1e-12:
-                hl_rgb = gain_hl_rgb
-            elif delta < -1e-12:
-                hl_rgb = loss_hl_rgb
-            else:
-                hl_rgb = neutral_hl_rgb
-            nbr_rgba = _draw_mol_rgba(
-                nbr_mol,
-                size=(420, 320),
-                highlight_atoms=diff_atoms if highlight_diff else None,
-                highlight_color=hl_rgb,
-            )
-
-            # Position each outer molecule with guaranteed clearance for a uniform dashed connector
-            cos_t, sin_t = math.cos(theta), math.sin(theta)
-            r_start = r_out + 0.025
-            r_dash_end = r_out + 0.135
-            min_inner_r = r_dash_end + 0.065  # 0.065 data-unit breathing gap past dash tip
-            r_mol_eff = r_mol
-            ink_y, ink_x = np.nonzero(nbr_rgba[:, :, 3] > 20)
-            if len(ink_x) > 0:
-                img_h, img_w = nbr_rgba.shape[:2]
-                dx = (ink_x - 0.5 * img_w) * data_per_px
-                dy = (0.5 * img_h - ink_y) * data_per_px
-                d_perp = np.abs(-dx * sin_t + dy * cos_t)
-                inward_proj = -(dx * cos_t + dy * sin_t)
-                near_ray = d_perp <= 0.12
-                inward_reach = float(inward_proj[near_ray].max()) if np.any(near_ray) else float(inward_proj.max())
-                r_mol_eff = max(r_mol, min_inner_r + max(0.0, inward_reach))
-
-            mx = r_mol_eff * cos_t
-            my = r_mol_eff * sin_t
-            ax.plot(
-                [r_start * cos_t, r_dash_end * cos_t],
-                [r_start * sin_t, r_dash_end * sin_t],
-                color="#94A3B8",
-                lw=max(0.7, 1.1 * scale),
-                ls="--",
-                zorder=2,
-            )
-
-            nbr_box = AnnotationBbox(
-                OffsetImage(nbr_rgba, zoom=mol_zoom),
-                (mx, my),
+            center_bg = mpatches.Circle((0.0, 0.0), 0.46, facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=1.5 * scale, zorder=2)
+            ax.add_patch(center_bg)
+            focus_rgba = _draw_mol_rgba(focus_mol, size=(420, 320))
+            focus_box = AnnotationBbox(
+                OffsetImage(focus_rgba, zoom=0.40 * scale),
+                (0.0, 0.07),
                 frameon=False,
                 zorder=4,
             )
-            ax.add_artist(nbr_box)
+            ax.add_artist(focus_box)
 
-        cax = fig.add_axes([0.85, 0.22, 0.025, 0.54])
-        sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-        sm.set_array([])
-        cbar = fig.colorbar(sm, cax=cax)
-        cbar.ax.tick_params(labelsize=max(6.0, 10.0 * scale))
-        cax.text(0.5, 1.04, "Potency Gain (+)", transform=cax.transAxes, ha="center", va="bottom",
-                 fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=gain_lbl_rgb)
-        cax.text(0.5, -0.04, "Potency Loss (−)", transform=cax.transAxes, ha="center", va="top",
-                 fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=loss_lbl_rgb)
-
-        if title:
-            ax.set_title(
-                str(title),
-                fontsize=max(8.5, 15.8 * scale),
+            if metric == "%":
+                focus_sub = f"{focus_act:.4g}%"
+            else:
+                focus_sub = f"{_format_potency_label(metric, bold=True)} = {focus_act:.2f}"
+            ax.text(
+                0.0,
+                -0.31,
+                f"{resolved_focus}\n{focus_sub}",
+                ha="center",
+                va="center",
+                fontsize=max(4.0, 8.6 * scale),
                 fontweight="bold",
-                pad=max(6.0, 12.0 * scale),
                 color="#0F172A",
+                zorder=5,
             )
 
-        if metric == "%":
-            delta_desc = "Change in % Activity"
-        else:
-            delta_desc = f"Change in {_format_potency_label(metric, bold=False)}"
-        ax.text(
-            0.0,
-            -1.78,
-            f"Δ = {delta_desc}   •   S = Similarity Score",
-            ha="center",
-            va="top",
-            fontsize=max(5.5, 10.2 * scale),
-            color="#475569",
-        )
+            r_in = 0.49
+            r_out = 0.96
+            r_mol = 1.42
+            r_start = r_out + 0.025
+            r_dash_end = r_out + 0.135
+            span_deg = 360.0 / k
+            gap_deg = min(2.0, span_deg * 0.07)
+            mol_zoom = (0.35 if k <= 8 else (0.33 if k <= 10 else 0.27)) * scale
+            data_per_px = (mol_zoom / 72.0) / max(in_per_data, 1e-6)
 
-        if savefig is not None:
-            save_str = os.fspath(savefig)
-            parent = os.path.dirname(save_str)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            fig.savefig(save_str, dpi=dpi, bbox_inches="tight", facecolor="white")
+            for idx_pos, (_, signed_disp, delta, sim, nbr_name, nbr_smi) in enumerate(selected):
+                center_deg = 90.0 - idx_pos * span_deg
+                t1 = center_deg - 0.5 * span_deg + 0.5 * gap_deg
+                t2 = center_deg + 0.5 * span_deg - 0.5 * gap_deg
+                rgba = cmap(norm(signed_disp))
+                wedge = mpatches.Wedge(
+                    (0.0, 0.0),
+                    r_out,
+                    t1,
+                    t2,
+                    width=(r_out - r_in),
+                    facecolor=rgba,
+                    edgecolor="#FFFFFF",
+                    linewidth=max(0.8, 1.6 * scale),
+                    zorder=3,
+                )
+                ax.add_patch(wedge)
 
-        if show:
-            plt.show()
-            return None
-        return fig
+                theta = math.radians(center_deg)
+                cos_t, sin_t = math.cos(theta), math.sin(theta)
+                tx = 0.5 * (r_in + r_out) * cos_t
+                ty = 0.5 * (r_in + r_out) * sin_t
+                lum = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
+                txt_color = "#FFFFFF" if lum < 0.35 else "#0F172A"
+                short_name = nbr_name if len(nbr_name) <= 14 else nbr_name[:12] + "…"
+                sign_str = "+" if delta >= 0 else ""
+                wedge_lbl = f"{short_name}\nΔ: {sign_str}{delta:.2f}\nS: {sim:.2f}"
+                ax.text(
+                    tx,
+                    ty,
+                    wedge_lbl,
+                    ha="center",
+                    va="center",
+                    fontsize=max(3.0, (7.0 if k <= 10 else 6.2) * scale),
+                    fontweight="bold",
+                    color=txt_color,
+                    zorder=5,
+                )
+
+                nbr_rgba = _prepare_cliff_wheel_neighbor_rgba(
+                    focus_mol=focus_mol,
+                    nbr_name=nbr_name,
+                    nbr_smi=nbr_smi,
+                    delta=delta,
+                    highlight_diff=highlight_diff,
+                    palette=palette,
+                )
+                r_mol_eff = _compute_outer_mol_radius(
+                    nbr_rgba=nbr_rgba,
+                    theta=theta,
+                    r_mol=r_mol,
+                    r_out=r_out,
+                    data_per_px=data_per_px,
+                )
+
+                ax.plot(
+                    [r_start * cos_t, r_dash_end * cos_t],
+                    [r_start * sin_t, r_dash_end * sin_t],
+                    color="#94A3B8",
+                    lw=max(0.7, 1.1 * scale),
+                    ls="--",
+                    zorder=2,
+                )
+                nbr_box = AnnotationBbox(
+                    OffsetImage(nbr_rgba, zoom=mol_zoom),
+                    (r_mol_eff * cos_t, r_mol_eff * sin_t),
+                    frameon=False,
+                    zorder=4,
+                )
+                ax.add_artist(nbr_box)
+
+            cax = fig.add_axes([0.85, 0.22, 0.025, 0.54])
+            sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            sm.set_array([])
+            cbar = fig.colorbar(sm, cax=cax)
+            cbar.ax.tick_params(labelsize=max(6.0, 10.0 * scale))
+            cax.text(0.5, 1.04, "Potency Gain (+)", transform=cax.transAxes, ha="center", va="bottom",
+                     fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=palette["gain_lbl_rgb"])
+            cax.text(0.5, -0.04, "Potency Loss (−)", transform=cax.transAxes, ha="center", va="top",
+                     fontsize=max(6.0, 10.0 * scale), fontweight="bold", color=palette["loss_lbl_rgb"])
+
+            if title:
+                ax.set_title(
+                    str(title),
+                    fontsize=max(8.5, 15.8 * scale),
+                    fontweight="bold",
+                    pad=max(6.0, 12.0 * scale),
+                    color="#0F172A",
+                )
+
+            if metric == "%":
+                delta_desc = "Change in % Activity"
+            else:
+                delta_desc = f"Change in {_format_potency_label(metric, bold=False)}"
+            ax.text(
+                0.0,
+                -1.78,
+                f"Δ = {delta_desc}   •   S = Similarity Score",
+                ha="center",
+                va="top",
+                fontsize=max(5.5, 10.2 * scale),
+                color="#475569",
+            )
+
+            if savefig is not None:
+                save_str = os.fspath(savefig)
+                parent = os.path.dirname(save_str)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                fig.savefig(save_str, dpi=dpi, bbox_inches="tight", facecolor="white")
+
+            if show:
+                plt.show()
+                plt.close(fig)
+                return None
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
 
 
 def _write_single_cliff_pml(
@@ -1380,69 +1646,40 @@ def _write_single_cliff_pml(
     verbose: bool = True,
 ) -> None:
     """Write a PyMOL ``.pml`` script highlighting one molecule's non-MCS activity-cliff features."""
+    aromatic_rings, atom_pins = _classify_cliff_features(mol, diff_indices)
+
     with open(savepath, "w") as f:
         f.write("# Drag-and-drop PyMOL script generated by pharmacophore-toolkit (SAR)\n")
         f.write("set auto_zoom, off\n\n")
 
-        f.write("set_color Hydrophob, [46, 204, 113]\n")
-        f.write("set_color HDonor, [33, 150, 243]\n")
-        f.write("set_color HAcceptor, [244, 67, 54]\n")
-        f.write("set_color DualH, [255, 0, 255]\n")
-        f.write("set_color Aromatic, [255, 235, 59]\n\n")
+        for pymol_name, rgb in _CLIFF_PYMOL_COLORS.values():
+            f.write(f"set_color {pymol_name}, [{rgb[0]:.3f}, {rgb[1]:.3f}, {rgb[2]:.3f}]\n")
+        f.write("\n")
 
-        conf = mol.GetConformer()
-        aromatic_atom_indices = set()
         group_members: list[str] = []
-        ring_info = mol.GetRingInfo()
-        for x, ring in enumerate(ring_info.AtomRings()):
-            if all(mol.GetAtomWithIdx(idx).GetIsAromatic() for idx in ring):
-                if any(idx in diff_indices for idx in ring):
-                    coords = [conf.GetAtomPosition(idx) for idx in ring]
-                    centroid = np.mean(coords, axis=0)
+        for ring in aromatic_rings:
+            cx, cy, cz = ring["centroid"]
+            obj_name = f"{mol_prefix}_Aromatic_{ring['ring_idx']}"
+            f.write(f"pseudoatom {obj_name}, pos=[{cx:.3f}, {cy:.3f}, {cz:.3f}]\n")
+            f.write(f"show spheres, {obj_name}\n")
+            f.write(f"hide nonbonded, {obj_name}\n")
+            f.write(f"set sphere_scale, 0.5, {obj_name}\n")
+            f.write(f"color Aromatic, {obj_name}\n")
+            f.write(f"set sphere_transparency, 0.0, {obj_name}\n\n")
+            group_members.append(obj_name)
 
-                    obj_name = f"{mol_prefix}_Aromatic_{x}"
-                    f.write(
-                        f"pseudoatom {obj_name}, pos=[{centroid[0]:.3f}, {centroid[1]:.3f}, {centroid[2]:.3f}]\n"
-                    )
-                    f.write(f"show spheres, {obj_name}\n")
-                    f.write(f"hide nonbonded, {obj_name}\n")
-                    f.write(f"set sphere_scale, 0.5, {obj_name}\n")
-                    f.write(f"color Aromatic, {obj_name}\n")
-                    f.write(f"set sphere_transparency, 0.0, {obj_name}\n\n")
-                    group_members.append(obj_name)
-
-                    for idx in ring:
-                        aromatic_atom_indices.add(idx)
-
-        for idx in diff_indices:
-            atom = mol.GetAtomWithIdx(idx)
-            symbol = atom.GetSymbol()
-            if symbol == 'H':
-                continue
-            pos = conf.GetAtomPosition(idx)
-
-            donor, acceptor = _cliff_atom_roles(atom)
-
-            color = None
-            label = ""
-            if donor and acceptor:
-                color, label = "DualH", "Dual"
-            elif donor:
-                color, label = "HDonor", "Donor"
-            elif acceptor:
-                color, label = "HAcceptor", "Acceptor"
-            elif idx not in aromatic_atom_indices and symbol in ['C', 'F', 'Cl', 'Br', 'I']:
-                color, label = "Hydrophob", "Hydrophobic"
-
-            if color:
-                obj_name = f"{mol_prefix}_Pin_{label}_{idx}"
-                f.write(f"pseudoatom {obj_name}, pos=[{pos.x:.3f}, {pos.y:.3f}, {pos.z:.3f}]\n")
-                f.write(f"show spheres, {obj_name}\n")
-                f.write(f"color {color}, {obj_name}\n")
-                f.write(f"set sphere_transparency, 0.3, {obj_name}\n")
-                scale = 0.7 if idx in aromatic_atom_indices else 1.0
-                f.write(f"set sphere_scale, {scale}, {obj_name}\n\n")
-                group_members.append(obj_name)
+        for pin in atom_pins:
+            pymol_color, _ = _CLIFF_PYMOL_COLORS[pin["role"]]
+            obj_name = f"{mol_prefix}_Pin_{pin['role']}_{pin['index']}"
+            px, py, pz = pin["pos"]
+            f.write(f"pseudoatom {obj_name}, pos=[{px:.3f}, {py:.3f}, {pz:.3f}]\n")
+            f.write(f"show spheres, {obj_name}\n")
+            f.write(f"hide nonbonded, {obj_name}\n")
+            f.write(f"color {pymol_color}, {obj_name}\n")
+            f.write(f"set sphere_transparency, 0.3, {obj_name}\n")
+            scale = 0.7 if pin["in_aromatic_ring"] else 1.0
+            f.write(f"set sphere_scale, {scale}, {obj_name}\n\n")
+            group_members.append(obj_name)
 
         group_name = f"{mol_prefix}_cliffs"
         if group_members:
