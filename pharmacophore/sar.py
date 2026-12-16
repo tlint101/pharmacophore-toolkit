@@ -363,23 +363,22 @@ class SAR:
             _parse_smiles_or_raise(smi, row_idx, smi_col)
             for row_idx, smi in enumerate(smi_list)
         ]
-        fp_list = [_calculate_fingerprint(mol, fp_type=type, radius=radius, fpSize=bits) for mol in mol_list]
+        fp_list = _calculate_fingerprints(mol_list, fp_type=type, radius=radius, fpSize=bits)
 
         mol_names = self._row_mol_names()
 
         col_prefix, metric = _resolve_assay_metric(assay=assay, units=self.units)
 
         sal_list = []
-        for i, fp in enumerate(fp_list):
-            sim_list = DataStructs.BulkTanimotoSimilarity(fp, fp_list)
-            for j in range(0, i):
+        for i in range(1, len(fp_list)):
+            sim_list = DataStructs.BulkTanimotoSimilarity(fp_list[i], fp_list[:i])
+            for j, sim in enumerate(sim_list):
                 if potency_list[i] >= potency_list[j]:
                     hi, lo = i, j
                 else:
                     hi, lo = j, i
 
                 delta = abs(potency_list[hi] - potency_list[lo])
-                sim = sim_list[j]
                 sal_list.append(
                     [mol_names[hi], mol_names[lo], sim, delta / (1 - sim + 0.001), smi_list[hi], smi_list[lo],
                      potency_list[hi], potency_list[lo]])
@@ -1694,9 +1693,62 @@ def _write_single_cliff_pml(
         print(f"Activity cliff script written to {savepath}.")
 
 
+_SUPPORTED_FP_TYPES: tuple[str, ...] = (
+    "morgan",
+    "featmorgan",
+    "rdkit",
+    "atompair",
+    "torsion",
+    "maccs",
+    "pattern",
+    "layered",
+    "avalon",
+)
+
+
+def _make_fingerprint_fn(fp_type: str = "morgan", radius: int = 2, fpSize: int = 1024):
+    """
+    Build a reusable per-molecule bit-vector fingerprint callable for a molecule series.
+
+    Instantiates RDKit fingerprint generators once so callers avoid reconstructing generator
+    objects inside per-molecule loops.
+    """
+    fp_key = fp_type.lower() if isinstance(fp_type, str) else ""
+    if fp_key == "morgan":
+        return rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=fpSize).GetFingerprint
+    if fp_key == "featmorgan":
+        return rdFingerprintGenerator.GetMorganGenerator(
+            radius=radius,
+            fpSize=fpSize,
+            atomInvariantsGenerator=rdFingerprintGenerator.GetMorganFeatureAtomInvGen(),
+        ).GetFingerprint
+    if fp_key == "rdkit":
+        return rdFingerprintGenerator.GetRDKitFPGenerator(fpSize=fpSize).GetFingerprint
+    if fp_key == "atompair":
+        return rdFingerprintGenerator.GetAtomPairGenerator(fpSize=fpSize).GetFingerprint
+    if fp_key == "torsion":
+        return rdFingerprintGenerator.GetTopologicalTorsionGenerator(fpSize=fpSize).GetFingerprint
+    if fp_key == "maccs":
+        return MACCSkeys.GenMACCSKeys
+    if fp_key == "pattern":
+        return lambda mol: Chem.PatternFingerprint(mol, fpSize=fpSize)
+    if fp_key == "layered":
+        return lambda mol: Chem.LayeredFingerprint(mol, fpSize=fpSize)
+    if fp_key == "avalon":
+        return lambda mol: pyAvalonTools.GetAvalonFP(mol, nBits=fpSize)
+    raise ValueError(f"Unknown fingerprint type: {fp_type}. Choose from {list(_SUPPORTED_FP_TYPES)}")
+
+
+def _calculate_fingerprints(mols, fp_type: str = "morgan", radius: int = 2, fpSize: int = 1024) -> list:
+    """Compute bit-vector fingerprints for a sequence of RDKit molecules using one shared generator."""
+    fp_fn = _make_fingerprint_fn(fp_type=fp_type, radius=radius, fpSize=fpSize)
+    return [fp_fn(mol) for mol in mols]
+
+
 def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):
     """
     Calculates a bit-vector fingerprint using one of RDKit's algorithms.
+
     :param mol: Chem.Mol
         RDKit Mol object.
     :param fp_type: str
@@ -1705,26 +1757,10 @@ def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):
     :param radius: int
         Only used for Morgan and FeatMorgan types.
     :param fpSize: int
-        Size of the bit vector. Parma is ignored if 'maccs' is used.
+        Size of the bit vector. Param is ignored if 'maccs' is used.
     :return: ExplicitBitVect
     """
-    fingerprints = {
-        'morgan': lambda: rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=fpSize).GetFingerprint(mol),
-        'featmorgan': lambda: rdFingerprintGenerator.GetMorganGenerator(
-            radius=radius, fpSize=fpSize,
-            atomInvariantsGenerator=rdFingerprintGenerator.GetMorganFeatureAtomInvGen()).GetFingerprint(mol),
-        'rdkit': lambda: rdFingerprintGenerator.GetRDKitFPGenerator(fpSize=fpSize).GetFingerprint(mol),
-        'atompair': lambda: rdFingerprintGenerator.GetAtomPairGenerator(fpSize=fpSize).GetFingerprint(mol),
-        'torsion': lambda: rdFingerprintGenerator.GetTopologicalTorsionGenerator(fpSize=fpSize).GetFingerprint(mol),
-        'maccs': lambda: MACCSkeys.GenMACCSKeys(mol),
-        'pattern': lambda: Chem.PatternFingerprint(mol, fpSize=fpSize),
-        'layered': lambda: Chem.LayeredFingerprint(mol, fpSize=fpSize),
-        'avalon': lambda: pyAvalonTools.GetAvalonFP(mol, nBits=fpSize),
-    }
-
-    if fp_type.lower() not in fingerprints:
-        raise ValueError(f"Unknown fingerprint type: {fp_type}. Choose from {list(fingerprints)}")
-    return fingerprints[fp_type.lower()]()
+    return _make_fingerprint_fn(fp_type=fp_type, radius=radius, fpSize=fpSize)(mol)
 
 
 if __name__ == "__main__":

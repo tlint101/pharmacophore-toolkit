@@ -44,7 +44,7 @@ from pharmacophore._view3d import (
     marimo_export_controls_html,
     marimo_snapshot_and_pan_js,
 )
-from pharmacophore.sar import _calculate_fingerprint, _resolve_name_col
+from pharmacophore.sar import _calculate_fingerprints, _resolve_name_col
 
 _CLIFF_LAYERS = ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav")
 _ACTIVE_LAYERS = ("ActiveNeg", "ActivePos", "ActiveHydrophobic")
@@ -973,18 +973,23 @@ class Cliffs:
         if not (0.0 <= float(shape_weight) <= 1.0):
             raise ValueError(f"shape_weight must lie in [0, 1], got {shape_weight}.")
 
-        key = (sim_mode, fp_type.lower(), int(bits), int(radius), round(float(shape_weight), 4))
+        if sim_mode == "3d":
+            key = (sim_mode, None, None, None, round(float(shape_weight), 4))
+        else:
+            key = (sim_mode, fp_type.lower(), int(bits), int(radius), round(float(shape_weight), 4))
         if key in self._sim_cache:
             return self._sim_cache[key]
 
         n = len(self.mols)
-        fps = [
-            _calculate_fingerprint(m, fp_type=fp_type, radius=radius, fpSize=bits)
-            for m in self._mols_no_h
-        ]
-        sim_2d = np.ones((n, n), dtype=np.float64)
-        for i in range(n):
-            sim_2d[i, :] = DataStructs.BulkTanimotoSimilarity(fps[i], fps)
+        if sim_mode in ("2d", "hybrid"):
+            fps = _calculate_fingerprints(self._mols_no_h, fp_type=fp_type, radius=radius, fpSize=bits)
+            sim_2d = np.ones((n, n), dtype=np.float64)
+            for i in range(1, n):
+                vals = DataStructs.BulkTanimotoSimilarity(fps[i], fps[:i])
+                sim_2d[i, :i] = vals
+                sim_2d[:i, i] = vals
+        else:
+            sim_2d = np.full((n, n), np.nan, dtype=np.float64)
 
         if sim_mode in ("3d", "hybrid"):
             self._ensure_mol_fields()
@@ -1060,7 +1065,7 @@ class Cliffs:
                         "activity_1": round(float(self._activities[hi]), 4),
                         "activity_2": round(float(self._activities[lo]), 4),
                         "delta_activity": round(delta, 4),
-                        "sim_2d": round(float(sim_2d[hi, lo]), 4),
+                        "sim_2d": round(float(sim_2d[hi, lo]), 4) if math.isfinite(sim_2d[hi, lo]) else np.nan,
                         "sim_3d": round(float(sim_3d[hi, lo]), 4) if math.isfinite(sim_3d[hi, lo]) else np.nan,
                         "similarity": round(s_val, 4),
                         "disparity": round(disp, 4),
