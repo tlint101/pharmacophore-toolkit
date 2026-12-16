@@ -79,9 +79,15 @@ from pharmacophore._view3d import (
     marimo_standard_toolbar_html,
 )
 
-_POS_CHARGED_N_QUERY = Chem.MolFromSmarts("[#7;+;!$([N+]([O-]))]")
-_POS_AMINE_QUERY = Chem.MolFromSmarts("[$([NX3;H2,H1,H0;!$(NC=O);!$(NS=O);!$(Na)])]")
-_NEG_ACID_O_QUERY = Chem.MolFromSmarts("[$([OX1-,OX2H1][CX3,SX4,PX4]=O)]")
+_POS_CHARGED_N_QUERY = Chem.MolFromSmarts(
+    "[#7;+;!$([#7+]([O-]));!$([#7+]=[#7-]);!$([#7+]#[#7]);!$([#7+]#[#6-])]"
+)
+_POS_AMINE_QUERY = Chem.MolFromSmarts(
+    "[$([NX3;+0;H2,H1,H0;!$(NC=O);!$(NC=S);!$(NS=O);!$(NP=O);!$(NC#N);!$(NN=O);!$(Na)])]"
+)
+_NEG_ACID_O_QUERY = Chem.MolFromSmarts(
+    "[$([OX1-,OX2H1][CX3,SX4,PX4]=O),$([OX1]=[CX3,SX4,PX4][OX1-,OX2H1])]"
+)
 
 _SUMMARY_COLUMNS = [
     "residue_name",
@@ -3143,7 +3149,7 @@ class PLI:
                 and chg == 0
                 and not any(nb.GetAtomicNum() in (7, 8, 15, 16) for nb in heavy_atom.GetNeighbors())
             )
-            if is_nonpolar_c or anum in (9, 17, 35, 53):
+            if is_nonpolar_c or (chg == 0 and anum in (9, 17, 35, 53)):
                 hydrophobes.add(heavy_idx)
 
         pos_atoms: set[int] = set()
@@ -3164,9 +3170,10 @@ class PLI:
 
         lig_conf = lig_no_h.GetConformer()
         arom_rings: list[tuple[tuple[int, ...], np.ndarray, np.ndarray]] = []
-        for ring in lig_no_h.GetRingInfo().AtomRings():
+        ring_info = lig_no_h.GetRingInfo()
+        for ring, bond_ring in zip(ring_info.AtomRings(), ring_info.BondRings()):
             if len(ring) in (5, 6) and all(
-                lig_no_h.GetAtomWithIdx(i).GetIsAromatic() for i in ring
+                lig_no_h.GetBondWithIdx(b).GetIsAromatic() for b in bond_ring
             ):
                 coords = np.array([lig_conf.GetAtomPosition(i) for i in ring], dtype=float)
                 centroid = coords.mean(axis=0)
@@ -5084,10 +5091,10 @@ def _dropdown_labels(names: list[str]) -> list[str]:
 
 def _build_heavy_atom_map(mol: Chem.Mol) -> tuple[Chem.Mol, dict[int, int], dict[int, int]]:
     """
-    Create a heavy-atom-only copy of mol (removing explicit hydrogens) and return bidirectional atom index maps.
+    Create a heavy-atom-only copy of mol (removing explicit and isotopic hydrogens) and return bidirectional atom index maps.
     :return: (mol_no_h, full_to_heavy_idx, heavy_to_full_idx)
     """
-    return strip_hs_with_index_map(mol)
+    return strip_hs_with_index_map(mol, remove_isotopes=True)
 
 
 def _format_poseview_label(
