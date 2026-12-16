@@ -174,9 +174,10 @@ class PLI:
         """
         Initialize a Protein–Ligand Interaction (PLI) analyzer from a receptor. A protein structure (.pdb) and the ligand
         file (.sdf) should be given. The protein structure is not modified. If waters are included, they are removed.
-        Metals are kept by default and non-protein molecules (solvents or additonal co-crystsallized ligands) are
-        ignored. For ligands, any existing hdyrogens, charges, and 3D coordinates are kept. No hydrogens are added unless
-        specified using "add_hs".
+        Metals are kept by default and non-protein molecules (solvents or additional co-crystallized ligands) are
+        ignored. For ligands, any existing hydrogens, charges, and 3D coordinates are kept. No hydrogens are added
+        unless specified using ``add_hs``.
+
         :param protein: str
             File path to the receptor structure in ``.pdb`` format.
         :param ligand: Union[str, os.PathLike, Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]
@@ -190,10 +191,18 @@ class PLI:
         :param keep_metals: bool
             Whether to keep metal ions in the binding pocket. Defaults to ``True``.
         :param add_hs: bool
-            If ``True``, adds 3D hydrogens to both protein and ligand with RDKit. Defaults to ``False``.
+            If ``True``, adds 3D hydrogens to both protein and ligand with RDKit. Defaults to ``False``. Note that
+            running ``add_hs=True`` on crystal PDBs lacking formal charges can neutralize ionizable sidechains
+            (e.g., ``ASP``/``GLU``/``LYS``) or add spurious hydrogens to uncharged metal ions (e.g., ``MG`` → ``MgH2``);
+            prefer pre-protonated receptors when exact protonation states are required.
         """
-        if pocket_cutoff <= 0:
-            raise ValueError(f"pocket_cutoff must be positive, got {pocket_cutoff}.")
+        if (
+            isinstance(pocket_cutoff, bool)
+            or not isinstance(pocket_cutoff, (int, float))
+            or not math.isfinite(float(pocket_cutoff))
+            or float(pocket_cutoff) <= 0
+        ):
+            raise ValueError(f"pocket_cutoff must be a positive finite number, got {pocket_cutoff!r}.")
 
         self.protein_pdb = str(protein)
         self.ligand_source = ligand
@@ -329,12 +338,76 @@ class PLI:
                 f"No valid receptor heavy atoms found in {self.protein_pdb} after filtering."
             )
 
+        # Precompute receptor aromatic rings (indices, centroid, unit normal) once per receptor
+        heavy_idx_to_res_key = dict(zip(kept_heavy_atom_indices, kept_heavy_res_keys))
+        aromatic_rings: dict[
+            tuple[str, int, str, str], list[tuple[tuple[int, ...], np.ndarray, np.ndarray]]
+        ] = {}
+        seen_rings: dict[tuple[str, int, str, str], set[frozenset[int]]] = {}
+
+        for ring in self.protein.GetRingInfo().AtomRings():
+            if len(ring) not in (5, 6):
+                continue
+            first_rk = heavy_idx_to_res_key.get(ring[0])
+            if first_rk is None:
+                continue
+            if residue_atoms[first_rk]["residue_name"] not in PROTEIN_AROMATIC_RESIDUES:
+                continue
+            if not all(heavy_idx_to_res_key.get(i) == first_rk for i in ring[1:]):
+                continue
+            fset = frozenset(ring)
+            res_seen = seen_rings.setdefault(first_rk, set())
+            if fset in res_seen:
+                continue
+            res_seen.add(fset)
+            coords = prot_positions[list(ring)]
+            aromatic_rings.setdefault(first_rk, []).append(
+                (tuple(ring), coords.mean(axis=0), _ring_normal(coords))
+            )
+
+        # Fallback by standard PDB atom names when sanitization/bond order skipped a ring
+        for res_key, res_entry in residue_atoms.items():
+            ring_name_sets = PROTEIN_AROMATIC_RING_ATOMS.get(res_entry["residue_name"])
+            if not ring_name_sets:
+                continue
+            name_to_idx = {
+                self.protein.GetAtomWithIdx(i).GetPDBResidueInfo().GetName().strip().upper(): i
+                for i in res_entry["heavy_atom_indices"]
+            }
+            res_seen = seen_rings.setdefault(res_key, set())
+            for ring_names in ring_name_sets:
+                if all(n in name_to_idx for n in ring_names):
+                    ring = tuple(name_to_idx[n] for n in ring_names)
+                    fset = frozenset(ring)
+                    if fset not in res_seen:
+                        res_seen.add(fset)
+                        coords = prot_positions[list(ring)]
+                        aromatic_rings.setdefault(res_key, []).append(
+                            (ring, coords.mean(axis=0), _ring_normal(coords))
+                        )
+
         return {
             "residue_atoms": residue_atoms,
             "kept_heavy_atom_indices": kept_heavy_atom_indices,
             "kept_heavy_res_keys": kept_heavy_res_keys,
             "prot_heavy_coords": prot_positions[kept_heavy_atom_indices],
+            "aromatic_rings": aromatic_rings,
         }
+
+    @staticmethod
+    def _chunked_min_sq_dists(
+        prot_coords: np.ndarray,
+        lig_coords: np.ndarray,
+        chunk_size: int = 1024,
+    ) -> np.ndarray:
+        """Compute per-protein-atom minimum squared distance to ``lig_coords`` in memory-bounded chunks."""
+        n_prot = len(prot_coords)
+        out = np.empty(n_prot, dtype=float)
+        for start in range(0, n_prot, chunk_size):
+            end = min(start + chunk_size, n_prot)
+            diff = prot_coords[start:end, None, :] - lig_coords[None, :, :]
+            out[start:end] = np.sum(diff * diff, axis=-1).min(axis=1)
+        return out
 
     def _extract_pocket_residues(
         self,
@@ -344,6 +417,7 @@ class PLI:
         """
         Validate 3D coordinate alignment against a heavy-atom ligand and collect all cached receptor residues
         within self.pocket_cutoff Å.
+
         :param lig_no_h: Optional[Chem.Mol]
             Heavy-atom ligand molecule. Defaults to self.ligand_no_h.
         :param validate_alignment: bool
@@ -358,29 +432,39 @@ class PLI:
 
         idx_cache = self._receptor_index
         prot_heavy_coords = idx_cache["prot_heavy_coords"]
-        # Pairwise distance matrix: shape (N_prot_heavy, N_lig_heavy)
-        dists = np.linalg.norm(
-            prot_heavy_coords[:, None, :] - lig_heavy_coords[None, :, :],
-            axis=-1,
-        )
-        min_per_prot_atom = dists.min(axis=1)
-        overall_min_dist = float(min_per_prot_atom.min())
+        kept_res_keys = idx_cache["kept_heavy_res_keys"]
+        cutoff = self.pocket_cutoff
 
-        if overall_min_dist >= self.pocket_cutoff:
+        # Pure-NumPy AABB pre-filter + chunked squared distances (avoids dense N_prot x N_lig x 3 allocation)
+        pad = cutoff + 1e-9
+        lig_min = lig_heavy_coords.min(axis=0) - pad
+        lig_max = lig_heavy_coords.max(axis=0) + pad
+        cand_indices = np.flatnonzero(
+            np.all((prot_heavy_coords >= lig_min) & (prot_heavy_coords <= lig_max), axis=1)
+        )
+
+        res_min_dist: dict[tuple[str, int, str, str], float] = {}
+        if len(cand_indices) > 0:
+            cand_dists = np.sqrt(
+                self._chunked_min_sq_dists(prot_heavy_coords[cand_indices], lig_heavy_coords)
+            )
+            hit_local = np.flatnonzero(cand_dists <= cutoff)
+            for loc_i in hit_local:
+                res_key = kept_res_keys[int(cand_indices[int(loc_i)])]
+                d_val = float(cand_dists[int(loc_i)])
+                if res_key not in res_min_dist or d_val < res_min_dist[res_key]:
+                    res_min_dist[res_key] = d_val
+
+        if not res_min_dist:
             if not validate_alignment:
                 return []
+            all_min_d2 = self._chunked_min_sq_dists(prot_heavy_coords, lig_heavy_coords)
+            overall_min_dist = float(math.sqrt(float(all_min_d2.min())))
             raise ValueError(
-                f"No receptor atoms found within {self.pocket_cutoff:.1f} Å of the ligand "
+                f"No receptor atoms found within {cutoff:.1f} Å of the ligand "
                 f"(closest heavy-atom distance: {overall_min_dist:.2f} Å). Ensure the protein .pdb "
                 f"and ligand .sdf share the same 3D binding-site coordinate frame."
             )
-
-        res_min_dist: dict[tuple[str, int, str, str], float] = {}
-        for res_key, d in zip(idx_cache["kept_heavy_res_keys"], min_per_prot_atom):
-            d_val = float(d)
-            if d_val <= self.pocket_cutoff:
-                if res_key not in res_min_dist or d_val < res_min_dist[res_key]:
-                    res_min_dist[res_key] = d_val
 
         residue_atoms = idx_cache["residue_atoms"]
         pocket_list = []
@@ -541,7 +625,7 @@ class PLI:
         :param hbond_dist: float
             Maximum heavy-atom donor–acceptor distance (Å) for hydrogen bonds.
         :param hbond_angle: float
-            Minimum D-H...A angle (degrees) when explicit donor hydrogen are present.
+            Minimum D-H...A angle (degrees) when explicit donor hydrogens are present.
         :param hydrophobic_dist: float
             Maximum heavy-atom distance (Å) for hydrophobic contacts.
         :param ionic_dist: float
@@ -667,6 +751,7 @@ class PLI:
     ) -> pd.DataFrame:
         """
         Generate a protein–ligand interaction count table across all loaded ligands.
+
         :param mol_names: Optional[list[str]]
             Optional display names corresponding to each loaded ligand row. When None, uses each molecule's
             ``_Name`` property or falls back to ``'Mol_0'``, ``'Mol_1'``, ...
@@ -866,6 +951,7 @@ class PLI:
     ):
         """
         Render a categorical protein–ligand interaction fingerprint barcode plot using Matplotlib.
+
         :param data: Optional[pd.DataFrame]
             Optional interaction count DataFrame produced by PLI.to_df(). When None (default), computed internally
             via ``self.to_df(**to_df_kwargs)``.
@@ -1163,6 +1249,7 @@ class PLI:
         directory (writing ``<dir>/<mol_name>_pli.pml``). When exporting multiple ligands (including the
         default ``mol=None`` on multi-ligand ``PLI`` objects), ``savepath`` must be an output directory and
         writes ``<mol_name>_pli.pml`` per ligand with molecule-prefixed PyMOL object and group names.
+
         :param savepath: Union[str, os.PathLike]
             Required ``.pml`` file path (single ligand) or output directory path (single or multiple ligands).
         :param mol: Optional[Union[int, str, list[Union[int, str]], tuple[Union[int, str], ...]]]
@@ -1265,6 +1352,7 @@ class PLI:
         Render an interactive 3D protein–ligand interaction view using py3Dmol (Jupyter) or 3Dmol.js (Marimo).
         Automatically shows a dropdown molecule selector when multiple ligands are loaded, or renders directly when
         a single ligand is loaded.
+
         :param type: str
             Notebook rendering backend: 'jupyter' (default) or 'marimo'.
         :param pocket_repr: str
@@ -1295,7 +1383,9 @@ class PLI:
             Interactive py3Dmol viewer (when 1 ligand is loaded), None after displaying an ipywidgets dropdown in
             Jupyter (when multiple ligands are loaded), or Marimo iframe widget.
         """
-        backend = str(type).lower()
+        if not isinstance(type, str):
+            raise ValueError("Only 'jupyter' or 'marimo' accepted for type!")
+        backend = type.lower()
         if backend not in ("jupyter", "marimo"):
             raise ValueError("Only 'jupyter' or 'marimo' accepted for type!")
 
@@ -1312,7 +1402,14 @@ class PLI:
                     f"Invalid protein_repr={protein_repr!r}. Expected 'cartoon', 'line', or None."
                 )
 
-        if not isinstance(window, (tuple, list)) or len(window) != 2 or int(window[0]) <= 0 or int(window[1]) <= 0:
+        if (
+            not isinstance(window, (tuple, list))
+            or len(window) != 2
+            or any(
+                isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or int(dim) <= 0
+                for dim in window
+            )
+        ):
             raise ValueError(f"window must be a (width, height) tuple of positive integers, got {window!r}.")
         win_size = (int(window[0]), int(window[1]))
 
@@ -1498,6 +1595,7 @@ class PLI:
     ):
         """
         Render a 2D protein–ligand interaction diagram using RDKit and Matplotlib.
+
         :param mol: Union[int, str]
             0-based index or molecule name specifying which loaded ligand to draw. Defaults to ``0``.
         :param style: str
@@ -1534,9 +1632,10 @@ class PLI:
         :param figsize: Optional[tuple[float, float]]
             Optional Matplotlib figure size ``(width, height)`` in inches, applied identically across both
             ``'structures'`` and ``'circles'`` styles and preserved on display and export. Defaults to
-            ``(7.5, 6.0)``.
+            ``(7.5, 6.0)``. Pass ``figsize`` and ``savefig`` as keyword arguments to avoid positional ambiguity.
         :param savefig: Optional[str]
-            Optional output file path (.png, .svg, or any Matplotlib-supported vector/raster format).
+            Optional output file path (.png, .svg, or any Matplotlib-supported vector/raster format). Pass as a
+            keyword argument alongside ``figsize``.
         :param detect_kwargs: dict
             Optional keyword arguments forwarded to PLI._detect() (recomputes when options differ from the
             cached detection state). By
@@ -3107,6 +3206,8 @@ class PLI:
 
             if anum in METAL_ATOMIC_NUMS:
                 metal_atoms.append(heavy_idx)
+            # Broad donor set (all non-cationic N/O/S and anionic atoms) is intentional so amide/aryl
+            # heteroatoms and carboxylates within strict metal_dist (<= 2.8 Å) are captured uniformly.
             elif chg <= 0 and (anum in (7, 8, 16) or chg < 0):
                 metal_acceptors.append(heavy_idx)
 
@@ -3561,35 +3662,9 @@ class PLI:
         self, res_entry: dict
     ) -> list[tuple[tuple[int, ...], np.ndarray, np.ndarray]]:
         """
-        Extract (atom_indices, centroid, unit_normal) for aromatic sidechain rings of a pocket residue.
+        Return cached (atom_indices, centroid, unit_normal) tuples for aromatic sidechain rings of a pocket residue.
         """
-        prot_conf = self.protein.GetConformer()
-        res_set = set(res_entry["heavy_atom_indices"])
-        seen: set[frozenset[int]] = set()
-        rings: list[tuple[tuple[int, ...], np.ndarray, np.ndarray]] = []
-
-        for ring in self.protein.GetRingInfo().AtomRings():
-            if len(ring) in (5, 6) and set(ring).issubset(res_set):
-                fset = frozenset(ring)
-                seen.add(fset)
-                coords = np.array([prot_conf.GetAtomPosition(i) for i in ring], dtype=float)
-                rings.append((tuple(ring), coords.mean(axis=0), _ring_normal(coords)))
-
-        # Fallback by standard PDB atom names when sanitization/bond order skipped a ring
-        name_to_idx = {
-            self.protein.GetAtomWithIdx(i).GetPDBResidueInfo().GetName().strip().upper(): i
-            for i in res_entry["heavy_atom_indices"]
-        }
-        for ring_names in PROTEIN_AROMATIC_RING_ATOMS.get(res_entry["residue_name"], ()):
-            if all(n in name_to_idx for n in ring_names):
-                ring = tuple(name_to_idx[n] for n in ring_names)
-                fset = frozenset(ring)
-                if fset not in seen:
-                    seen.add(fset)
-                    coords = np.array([prot_conf.GetAtomPosition(i) for i in ring], dtype=float)
-                    rings.append((ring, coords.mean(axis=0), _ring_normal(coords)))
-
-        return rings
+        return list(self._receptor_index["aromatic_rings"].get(_residue_key(res_entry), ()))
 
     def _scan_hydrophobic(
         self,
