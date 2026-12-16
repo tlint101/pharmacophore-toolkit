@@ -39,6 +39,14 @@ _CLIFF_LAYERS = ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav")
 _ACTIVE_LAYERS = ("ActiveNeg", "ActivePos", "ActiveHydrophobic")
 _EXPLORED_LAYERS = ("ExploredShape", "ExploredHydrophobic", "ExploredNeg", "ExploredPos")
 _ALL_FIELD_LAYERS = _CLIFF_LAYERS + _ACTIVE_LAYERS + _EXPLORED_LAYERS
+_CLIFF_PLI_CONTACT_INTERACTIONS = (
+    "HBDonor",
+    "HBAcceptor",
+    "PiStacking",
+    "Cationic",
+    "Anionic",
+    "Hydrophobic",
+)
 
 _MAX_GRID_VOXELS = 2_000_000
 
@@ -877,17 +885,14 @@ class Cliffs:
             seen_atoms: set[int] = set()
             coords_list = []
             radii_list = []
-            for entry in self._pli._ligand_entries:
-                for res in entry["pocket_residues"]:
-                    if res["is_water"]:
+            for res in self._pli._get_pocket_residues(include_waters=False):
+                for a_idx in res["heavy_atom_indices"]:
+                    if a_idx in seen_atoms:
                         continue
-                    for a_idx in res["heavy_atom_indices"]:
-                        if a_idx in seen_atoms:
-                            continue
-                        seen_atoms.add(a_idx)
-                        p = prot_conf.GetAtomPosition(a_idx)
-                        coords_list.append([float(p.x), float(p.y), float(p.z)])
-                        radii_list.append(float(pt.GetRvdw(prot.GetAtomWithIdx(a_idx).GetAtomicNum())))
+                    seen_atoms.add(a_idx)
+                    p = prot_conf.GetAtomPosition(a_idx)
+                    coords_list.append([float(p.x), float(p.y), float(p.z)])
+                    radii_list.append(float(pt.GetRvdw(prot.GetAtomWithIdx(a_idx).GetAtomicNum())))
             if coords_list:
                 self._prot_coords = np.asarray(coords_list, dtype=np.float64)
                 self._prot_radii = np.asarray(radii_list, dtype=np.float64)
@@ -1524,27 +1529,22 @@ class Cliffs:
         ys = self.origin[1] + np.arange(ny, dtype=np.float64) * self.spacing
         zs = self.origin[2] + np.arange(nz, dtype=np.float64) * self.spacing
 
-        # Collect unique pocket residues across the ligand series
-        unique_res: dict[tuple, dict] = {}
-        for entry in self._pli._ligand_entries:
-            for res in entry["pocket_residues"]:
-                if res["is_water"]:
-                    continue
-                rk = (res["chain"], int(res["residue_number"]), res["insertion_code"], res["residue_name"])
-                unique_res.setdefault(rk, res)
+        # Collect unique pocket residues across the ligand series via PLI pocket interface
+        pocket_res = self._pli._get_pocket_residues(include_waters=False)
 
         # Differential PLI interactions between upper-half actives and lower-half less-actives (cached)
         clash_key = round(float(clash_dist), 4)
         if clash_key not in self._pli_contact_cache:
             self._pli_contact_cache[clash_key] = self._pli.to_df(
                 mol_names=self.mol_names,
-                interactions=["HBDonor", "HBAcceptor", "PiStacking", "Cationic", "Anionic", "Hydrophobic", "Clash"],
+                interactions=[*_CLIFF_PLI_CONTACT_INTERACTIONS, "Clash"],
                 count=False,
                 show_chain=True,
                 drop_empty=False,
                 clash_dist=clash_dist,
             )
         pli_df = self._pli_contact_cache[clash_key]
+        res_tags = self._pli._format_residue_tags(pocket_res, show_chain=True)
         n = len(self.mols)
         order = np.argsort(self._activities)
         n_group = max(1, n // 3) if n >= 3 else 1
@@ -1556,7 +1556,11 @@ class Cliffs:
         cut2 = float(contact_cutoff) ** 2
 
         rows = []
-        for (chain, rnum, icode, rname), res in unique_res.items():
+        for res, res_tag in zip(pocket_res, res_tags):
+            chain = res["chain"]
+            rnum = int(res["residue_number"])
+            icode = res["insertion_code"]
+            rname = res["residue_name"]
             res_pts = np.array(
                 [
                     [
@@ -1596,11 +1600,10 @@ class Cliffs:
                         scores[lname] = float(sub_vals.max())
 
             # Aggregate PLI contacts & clashes for this residue tag
-            res_tag = f"{rname.upper()}{rnum}{icode}{chain}" if chain else f"{rname.upper()}{rnum}{icode}"
             contact_cols = [
-                c
-                for c in pli_df.columns
-                if c.endswith(f"_{res_tag}") and not c.startswith("Clash_")
+                col
+                for itype in _CLIFF_PLI_CONTACT_INTERACTIONS
+                if (col := f"{itype}_{res_tag}") in pli_df.columns
             ]
             clash_col = f"Clash_{res_tag}"
 
@@ -1959,7 +1962,9 @@ class Cliffs:
         if self.protein_path is not None and self._pli is not None:
             with open(self.protein_path, "r") as f:
                 pdb_text = f.read()
-            pocket_sels = _build_pocket_sels(self._pli._ligand_entries[mol_idx]["pocket_residues"])
+            pocket_sels = _build_pocket_sels(
+                self._pli._get_pocket_residues(mol=mol_idx, include_waters=False)
+            )
 
         return {
             "mol_name": self.mol_names[mol_idx],
@@ -2146,7 +2151,7 @@ class Cliffs:
             with open(self.protein_path, "r") as f:
                 pdb_text = f.read()
             pocket_sels = _build_pocket_sels(
-                res for entry in self._pli._ligand_entries for res in entry["pocket_residues"]
+                self._pli._get_pocket_residues(include_waters=False)
             )
 
         grid_meta = {

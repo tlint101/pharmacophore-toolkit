@@ -3,6 +3,7 @@ Protein–Ligand Interactions (PLI): receptor/ligand loading, 3D contact detecti
 PyMOL .pml generation, structure-based pharmacophores, and protein-ligand interaction 2D diagrams.
 """
 
+from collections.abc import Sequence
 import io
 import itertools
 import math
@@ -370,6 +371,73 @@ class PLI:
 
         return pocket_list
 
+    def _get_pocket_residues(
+        self,
+        mol: Optional[Union[int, str]] = None,
+        *,
+        include_waters: bool = True,
+    ) -> list[dict]:
+        """
+        Return shallow-copied pocket residue metadata dictionaries for one ligand or the deduplicated
+        union across all loaded ligands.
+
+        :param mol: Optional[Union[int, str]]
+            0-based index or molecule name specifying a single ligand, or ``None`` (default) for the
+            deduplicated union across all loaded ligands.
+        :param include_waters: bool
+            Whether to include crystallographic water entries. Defaults to ``True``.
+        :return: list[dict]
+            Shallow copies of pocket residue metadata dictionaries in deterministic order.
+        """
+        if mol is not None:
+            entry = self._ligand_entries[self._resolve_ligand_index(mol)]
+            return [
+                dict(r)
+                for r in entry["pocket_residues"]
+                if include_waters or not r["is_water"]
+            ]
+
+        unique: dict[tuple[str, int, str, str], dict] = {}
+        for entry in self._ligand_entries:
+            for r in entry["pocket_residues"]:
+                if not include_waters and r["is_water"]:
+                    continue
+                rk = _residue_key(r)
+                existing = unique.get(rk)
+                if existing is None:
+                    unique[rk] = dict(r)
+                elif r["min_distance"] < existing["min_distance"]:
+                    existing["min_distance"] = r["min_distance"]
+
+        return sorted(
+            unique.values(),
+            key=lambda r: (
+                r["chain"],
+                r["residue_number"],
+                r["insertion_code"],
+                r["residue_name"],
+                r["pdb_residue_name"],
+            ),
+        )
+
+    def _format_residue_tags(
+        self,
+        residues: Sequence[dict],
+        *,
+        show_chain: Union[bool, str] = True,
+    ) -> list[str]:
+        """
+        Format uppercase table residue header tags aligned 1-to-1 with ``residues``.
+
+        :param residues: Sequence[dict]
+            Pocket residue metadata dictionaries (as returned by ``_get_pocket_residues()``).
+        :param show_chain: Union[bool, str]
+            Whether to append chain IDs (``True``, ``False``, or ``'auto'``). Defaults to ``True``.
+        :return: list[str]
+            Formatted residue tags matching ``PLI.to_df()`` column suffixes.
+        """
+        return _format_table_residue_tags(residues, show_chain=show_chain)
+
     def pocket_summary(self, mol: Union[int, str] = 0) -> pd.DataFrame:
         """
         Return a summary DataFrame of all receptor residues within pocket_cutoff of the selected ligand.
@@ -720,11 +788,21 @@ class PLI:
             }
             chain_pool = set(res_meta.keys())
 
-        if show_chain == "auto":
-            distinct_chains = {res_meta[rk]["chain"] for rk in chain_pool if res_meta[rk]["chain"]}
-            include_chain = len(distinct_chains) > 1
-        else:
-            include_chain = bool(show_chain)
+        pool_keys = sorted(
+            chain_pool,
+            key=lambda rk: (
+                res_meta[rk]["residue_number"],
+                res_meta[rk]["insertion_code"],
+                res_meta[rk]["chain"],
+                res_meta[rk]["residue_name"],
+                res_meta[rk]["pdb_residue_name"],
+            ),
+        )
+        pool_tags = self._format_residue_tags(
+            [res_meta[rk] for rk in pool_keys],
+            show_chain=show_chain,
+        )
+        rk_to_tag = dict(zip(pool_keys, pool_tags))
 
         order_idx = {name: i for i, name in enumerate(PROLIG_INTERACTION_ORDER)}
         sorted_pairs = sorted(
@@ -742,7 +820,7 @@ class PLI:
         pair_to_col: dict[tuple[str, tuple], str] = {}
         seen_cols: set[str] = set()
         for itype, rk in sorted_pairs:
-            col = f"{itype}_{_format_table_residue_tag(res_meta[rk], include_chain)}"
+            col = f"{itype}_{rk_to_tag[rk]}"
             pair_to_col[(itype, rk)] = col
             if col not in seen_cols:
                 seen_cols.add(col)
@@ -4825,6 +4903,25 @@ def _format_table_residue_tag(res_entry: dict, include_chain: bool) -> str:
     ch = res_entry["chain"] if (include_chain and res_entry["chain"]) else ""
     ins = res_entry.get("insertion_code", "")
     return f"{res_entry['residue_name']}{res_entry['residue_number']}{ins}{ch}"
+
+
+def _format_table_residue_tags(
+    residues: Sequence[dict],
+    *,
+    show_chain: Union[bool, str] = True,
+) -> list[str]:
+    """Format uppercase residue header tags aligned 1-to-1 with ``residues``."""
+    if not (isinstance(show_chain, bool) or show_chain == "auto"):
+        raise ValueError(f"Invalid show_chain={show_chain!r}. Expected True, False, or 'auto'.")
+    res_list = list(residues)
+    if not res_list:
+        return []
+    if show_chain == "auto":
+        distinct_chains = {r["chain"] for r in res_list if r["chain"]}
+        include_chain = len(distinct_chains) > 1
+    else:
+        include_chain = bool(show_chain)
+    return [_format_table_residue_tag(r, include_chain) for r in res_list]
 
 
 def _prepare_barcode_rows(
