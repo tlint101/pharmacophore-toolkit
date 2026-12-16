@@ -2331,7 +2331,7 @@ class PLI:
             for b in mol_2d.GetBonds()
         ]
         lig_bond_px_list = [float(np.linalg.norm(p1 - p0)) for p0, p1 in lig_bond_segs]
-        bond_px = float(np.median(lig_bond_px_list)) if lig_bond_px_list else 54.0
+        bond_px = max(float(np.median(lig_bond_px_list)), 1e-6) if lig_bond_px_list else 54.0
         lig_centroid = lig_pts_px.mean(axis=0)
 
         pocket_lookup: dict[tuple[str, int, str, str], dict] = {}
@@ -2726,7 +2726,7 @@ class PLI:
             float(np.linalg.norm(lig_pts[b.GetBeginAtomIdx()] - lig_pts[b.GetEndAtomIdx()]))
             for b in mol_2d.GetBonds()
         ]
-        l_bond = float(np.median(bond_lengths_2d)) if bond_lengths_2d else 1.5
+        l_bond = max(float(np.median(bond_lengths_2d)), 1e-6) if bond_lengths_2d else 1.5
         lig_centroid = lig_pts.mean(axis=0) if len(lig_pts) else np.zeros(2, dtype=float)
 
         # Group directed contacts so multi-contact/bidentate residues share one 2D residue mini-structure
@@ -3010,7 +3010,7 @@ class PLI:
             )
             for b in mol_2d_final.GetBonds()
         ]
-        bond_px = float(np.median(lig_bond_px)) if lig_bond_px else 50.0
+        bond_px = max(float(np.median(lig_bond_px)), 1e-6) if lig_bond_px else 50.0
 
         # Build pixel-coordinate connectors
         connectors: list[dict] = []
@@ -5460,6 +5460,70 @@ def _segments_intersect_2d(a0: np.ndarray, a1: np.ndarray, b0: np.ndarray, b1: n
     return (c1 * c2 < -1e-6) and (c3 * c4 < -1e-6)
 
 
+def _count_segment_intersections_batch(
+    a0: np.ndarray, a1: np.ndarray, b0_arr: np.ndarray, b1_arr: np.ndarray
+) -> int:
+    """Count strict 2D intersections between segment (a0, a1) and packed segments (b0_arr, b1_arr)."""
+    if len(b0_arr) == 0:
+        return 0
+    ax0, ay0 = float(a0[0]), float(a0[1])
+    ax1, ay1 = float(a1[0]), float(a1[1])
+    adx, ady = ax1 - ax0, ay1 - ay0
+    bx0, by0 = b0_arr[:, 0], b0_arr[:, 1]
+    bx1, by1 = b1_arr[:, 0], b1_arr[:, 1]
+    c1 = adx * (by0 - ay0) - ady * (bx0 - ax0)
+    c2 = adx * (by1 - ay0) - ady * (bx1 - ax0)
+    bdx = bx1 - bx0
+    bdy = by1 - by0
+    c3 = bdx * (ay0 - by0) - bdy * (ax0 - bx0)
+    c4 = bdx * (ay1 - by0) - bdy * (ax1 - bx0)
+    return int(np.count_nonzero((c1 * c2 < -1e-6) & (c3 * c4 < -1e-6)))
+
+
+def _point_to_single_seg_dist(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Compute Euclidean distance from each (M, 2) point to one 2D line segment (a, b)."""
+    ax, ay = float(a[0]), float(a[1])
+    abx = float(b[0]) - ax
+    aby = float(b[1]) - ay
+    ab2 = abx * abx + aby * aby
+    dx = points[:, 0] - ax
+    dy = points[:, 1] - ay
+    if ab2 < 1e-12:
+        return np.hypot(dx, dy)
+    t = np.clip((dx * abx + dy * aby) / ab2, 0.0, 1.0)
+    return np.hypot(dx - t * abx, dy - t * aby)
+
+
+def _point_to_single_seg_dist_scalar(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Compute Euclidean distance from one 2D point to one 2D line segment (a, b)."""
+    ax, ay = float(a[0]), float(a[1])
+    abx = float(b[0]) - ax
+    aby = float(b[1]) - ay
+    ab2 = abx * abx + aby * aby
+    dx = float(pt[0]) - ax
+    dy = float(pt[1]) - ay
+    if ab2 < 1e-12:
+        return math.hypot(dx, dy)
+    t = (dx * abx + dy * aby) / ab2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return math.hypot(dx - t * abx, dy - t * aby)
+
+
+def _point_to_segs_min_dist_packed(
+    pt: np.ndarray, b0_arr: np.ndarray, ab_arr: np.ndarray, ab2_arr: np.ndarray
+) -> float:
+    """Compute minimum Euclidean distance from one 2D point to packed segments (b0, b1-b0, |b1-b0|^2)."""
+    dx = float(pt[0]) - b0_arr[:, 0]
+    dy = float(pt[1]) - b0_arr[:, 1]
+    safe_ab2 = np.where(ab2_arr < 1e-12, 1.0, ab2_arr)
+    t = np.where(ab2_arr < 1e-12, 0.0, np.clip((dx * ab_arr[:, 0] + dy * ab_arr[:, 1]) / safe_ab2, 0.0, 1.0))
+    d2 = (dx - t * ab_arr[:, 0]) ** 2 + (dy - t * ab_arr[:, 1]) ** 2
+    return float(math.sqrt(float(d2.min())))
+
+
 def _point_to_segments_min_dist(points: np.ndarray, segs: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
     """Compute the minimum Euclidean distance from each (M, 2) point to a list of 2D line segments."""
     if not segs:
@@ -5489,106 +5553,218 @@ def _relax_2d_fragments(
     Iteratively relax residue fragment angles and radial distances in 2D molecule units to eliminate
     ligand overlaps, fragment/label collisions, and connector crossings.
     """
+    n_frags = len(frag_specs)
+    if n_frags == 0:
+        return
+
+    l_bond = max(float(l_bond), 1e-6)
     lig_bonds = [
         (lig_pts[b.GetBeginAtomIdx()], lig_pts[b.GetEndAtomIdx()])
         for b in mol_2d.GetBonds()
     ]
-    lig_coll_pts = list(lig_pts) + [0.5 * (p0 + p1) for p0, p1 in lig_bonds]
-    lig_coll = np.array(lig_coll_pts, dtype=float)
+    if lig_bonds:
+        b0_arr = np.array([p0 for p0, _ in lig_bonds], dtype=float)
+        b1_arr = np.array([p1 for _, p1 in lig_bonds], dtype=float)
+        lig_coll = np.vstack([lig_pts, 0.5 * (b0_arr + b1_arr)]) if len(lig_pts) else 0.5 * (b0_arr + b1_arr)
+    else:
+        b0_arr = np.empty((0, 2), dtype=float)
+        b1_arr = np.empty((0, 2), dtype=float)
+        lig_coll = np.asarray(lig_pts, dtype=float).reshape(-1, 2)
+    lig_x = lig_coll[:, 0]
+    lig_y = lig_coll[:, 1]
 
-    n_frags = len(frag_specs)
+    rad_x: list[np.ndarray] = []
+    rad_y: list[np.ndarray] = []
+    inv_lig_rx: list[np.ndarray] = []
+    inv_lig_ry: list[np.ndarray] = []
+    max_rx: list[float] = []
+    max_ry: list[float] = []
+    anchors = [spec["anchor_xy"] for spec in frag_specs]
+
+    for spec in frag_specs:
+        r_arr = np.asarray(spec["tpl"]["label_box_radii"], dtype=float).reshape(-1, 2)
+        rx = r_arr[:, 0]
+        ry = r_arr[:, 1]
+        rad_x.append(rx)
+        rad_y.append(ry)
+        inv_lig_rx.append(1.0 / np.maximum(rx + 0.55 * l_bond, 1e-6))
+        inv_lig_ry.append(1.0 / np.maximum(ry + 0.55 * l_bond, 1e-6))
+        max_rx.append(float(rx.max()) if len(rx) else 0.0)
+        max_ry.append(float(ry.max()) if len(ry) else 0.0)
+
+    def _frag_bbox(pts: np.ndarray, idx: int) -> tuple[float, float, float, float]:
+        if len(pts) == 0:
+            return (0.0, 0.0, 0.0, 0.0)
+        mx, my = max_rx[idx], max_ry[idx]
+        return (
+            float(pts[:, 0].min()) - mx,
+            float(pts[:, 0].max()) + mx,
+            float(pts[:, 1].min()) - my,
+            float(pts[:, 1].max()) + my,
+        )
+
     cache_pts: list[np.ndarray] = []
     cache_qs: list[np.ndarray] = []
-    for spec in frag_specs:
+    cache_bbox: list[tuple[float, float, float, float]] = []
+    for i, spec in enumerate(frag_specs):
         pts, q = _orient_fragment_coords(
             spec["tpl"], spec["anchor_xy"], spec["theta"], spec["d"], lig_pts, l_bond
         )
         cache_pts.append(pts)
         cache_qs.append(q)
+        cache_bbox.append(_frag_bbox(pts, i))
 
-    def _layout_energy() -> float:
-        energy = 0.0
-        # Soft anchor / radial priors
-        for spec in frag_specs:
-            dtheta = float(np.arctan2(np.sin(spec["theta"] - spec["theta_pref"]), np.cos(spec["theta"] - spec["theta_pref"])))
-            dd = (spec["d"] - spec["d_0"]) / l_bond
-            energy += 0.25 * (dtheta ** 2) + 0.15 * (dd ** 2)
+    seg_thresh = 0.85 * l_bond
 
-        # Fragment-vs-ligand collisions & connector-vs-ligand-bond crossings
-        for i in range(n_frags):
-            spec_i = frag_specs[i]
-            pts_i = cache_pts[i]
-            radii_i = spec_i["tpl"]["label_box_radii"]
-            for a_idx, (ax, ay) in enumerate(pts_i):
-                rx, ry = radii_i[a_idx]
-                dx = np.abs(lig_coll[:, 0] - ax) / (rx + 0.55 * l_bond)
-                dy = np.abs(lig_coll[:, 1] - ay) / (ry + 0.55 * l_bond)
-                norm2 = dx ** 2 + dy ** 2
-                pen = np.maximum(0.0, 1.0 - np.sqrt(norm2))
-                energy += 30.0 * float(np.sum(pen ** 2))
+    def _unary_energy(i: int, theta_i: float, d_i: float, pts_i: np.ndarray, q_i: np.ndarray) -> float:
+        spec_i = frag_specs[i]
+        dtheta = math.atan2(
+            math.sin(theta_i - spec_i["theta_pref"]),
+            math.cos(theta_i - spec_i["theta_pref"]),
+        )
+        dd = (d_i - spec_i["d_0"]) / l_bond
+        energy = 0.25 * (dtheta * dtheta) + 0.15 * (dd * dd)
 
-            p_i = spec_i["anchor_xy"]
-            q_i = cache_qs[i]
-            u_i = q_i - p_i
-            p_inset = p_i + 0.2 * u_i
-            for b0, b1 in lig_bonds:
-                if _segments_intersect_2d(p_inset, q_i, b0, b1):
-                    energy += 80.0
+        if len(lig_coll) and len(pts_i):
+            dx = (lig_x[None, :] - pts_i[:, 0:1]) * inv_lig_rx[i][:, None]
+            dy = (lig_y[None, :] - pts_i[:, 1:2]) * inv_lig_ry[i][:, None]
+            norm2 = dx * dx + dy * dy
+            mask = norm2 < 1.0
+            if mask.any():
+                pen = 1.0 - np.sqrt(norm2[mask])
+                energy += 30.0 * float(np.dot(pen, pen))
 
-        # Fragment-vs-fragment collisions & connector crossings
-        for i in range(n_frags):
-            pts_i = cache_pts[i]
-            rad_i = frag_specs[i]["tpl"]["label_box_radii"]
-            p_i, q_i = frag_specs[i]["anchor_xy"], cache_qs[i]
-            for j in range(i + 1, n_frags):
-                pts_j = cache_pts[j]
-                rad_j = frag_specs[j]["tpl"]["label_box_radii"]
-                p_j, q_j = frag_specs[j]["anchor_xy"], cache_qs[j]
-                if _segments_intersect_2d(p_i, q_i, p_j, q_j):
-                    energy += 120.0
-                for ai, (xi, yi) in enumerate(pts_i):
-                    rxi, ryi = rad_i[ai]
-                    for aj, (xj, yj) in enumerate(pts_j):
-                        rxj, ryj = rad_j[aj]
-                        norm_d = np.hypot((xi - xj) / (rxi + rxj), (yi - yj) / (ryi + ryj))
-                        if norm_d < 1.0:
-                            energy += 35.0 * float((1.0 - norm_d) ** 2)
-                # Connector j passing through fragment i
-                if len(pts_i) > 1:
-                    d_seg = _point_to_segments_min_dist(pts_i, [(p_j, q_j)])
-                    pen_seg = np.maximum(0.0, 0.85 * l_bond - d_seg)
-                    energy += 15.0 * float(np.sum(pen_seg ** 2))
-                if len(pts_j) > 1:
-                    d_seg = _point_to_segments_min_dist(pts_j, [(p_i, q_i)])
-                    pen_seg = np.maximum(0.0, 0.85 * l_bond - d_seg)
-                    energy += 15.0 * float(np.sum(pen_seg ** 2))
-
+        if len(b0_arr):
+            p_i = anchors[i]
+            p_inset = p_i + 0.2 * (q_i - p_i)
+            energy += 80.0 * _count_segment_intersections_batch(p_inset, q_i, b0_arr, b1_arr)
         return energy
 
-    # First check direct connector crossings and flip angles apart if any
+    def _pair_energy(
+        i: int,
+        pts_i: np.ndarray,
+        q_i: np.ndarray,
+        bb_i: tuple[float, float, float, float],
+        j: int,
+        pts_j: np.ndarray,
+        q_j: np.ndarray,
+        bb_j: tuple[float, float, float, float],
+    ) -> float:
+        p_i, p_j = anchors[i], anchors[j]
+        energy = 120.0 if _segments_intersect_2d(p_i, q_i, p_j, q_j) else 0.0
+
+        if (
+            len(pts_i)
+            and len(pts_j)
+            and not (bb_i[1] <= bb_j[0] or bb_j[1] <= bb_i[0] or bb_i[3] <= bb_j[2] or bb_j[3] <= bb_i[2])
+        ):
+            rx_sum = np.maximum(rad_x[i][:, None] + rad_x[j][None, :], 1e-6)
+            ry_sum = np.maximum(rad_y[i][:, None] + rad_y[j][None, :], 1e-6)
+            dx = (pts_i[:, 0:1] - pts_j[None, :, 0]) / rx_sum
+            dy = (pts_i[:, 1:2] - pts_j[None, :, 1]) / ry_sum
+            norm2 = dx * dx + dy * dy
+            mask = norm2 < 1.0
+            if mask.any():
+                pen = 1.0 - np.sqrt(norm2[mask])
+                energy += 35.0 * float(np.dot(pen, pen))
+
+        if len(pts_i) > 1:
+            d_seg = _point_to_single_seg_dist(pts_i, p_j, q_j)
+            pen_seg = np.maximum(0.0, seg_thresh - d_seg)
+            energy += 15.0 * float(np.dot(pen_seg, pen_seg))
+        if len(pts_j) > 1:
+            d_seg = _point_to_single_seg_dist(pts_j, p_i, q_i)
+            pen_seg = np.maximum(0.0, seg_thresh - d_seg)
+            energy += 15.0 * float(np.dot(pen_seg, pen_seg))
+        return energy
+
+    def _elem_energy(
+        k: int,
+        theta_k: float,
+        d_k: float,
+        pts_k: np.ndarray,
+        q_k: np.ndarray,
+        bb_k: tuple[float, float, float, float],
+    ) -> float:
+        e = _unary_energy(k, theta_k, d_k, pts_k, q_k)
+        for j in range(n_frags):
+            if j != k:
+                e += _pair_energy(k, pts_k, q_k, bb_k, j, cache_pts[j], cache_qs[j], cache_bbox[j])
+        return e
+
+    def _total_energy() -> float:
+        e = 0.0
+        for i in range(n_frags):
+            e += _unary_energy(i, frag_specs[i]["theta"], frag_specs[i]["d"], cache_pts[i], cache_qs[i])
+            for j in range(i + 1, n_frags):
+                e += _pair_energy(
+                    i, cache_pts[i], cache_qs[i], cache_bbox[i],
+                    j, cache_pts[j], cache_qs[j], cache_bbox[j],
+                )
+        return e
+
+    best_energy = _total_energy()
+
+    # Initial uncrossing swap for intersecting connector pairs (gated on strict energy improvement)
     for i in range(n_frags):
         for j in range(i + 1, n_frags):
-            if _segments_intersect_2d(
-                frag_specs[i]["anchor_xy"], cache_qs[i],
-                frag_specs[j]["anchor_xy"], cache_qs[j],
-            ):
+            if _segments_intersect_2d(anchors[i], cache_qs[i], anchors[j], cache_qs[j]):
                 ti, tj = frag_specs[i]["theta"], frag_specs[j]["theta"]
-                frag_specs[i]["theta"], frag_specs[j]["theta"] = tj, ti
-                cache_pts[i], cache_qs[i] = _orient_fragment_coords(
-                    frag_specs[i]["tpl"], frag_specs[i]["anchor_xy"], frag_specs[i]["theta"],
-                    frag_specs[i]["d"], lig_pts, l_bond,
+                di, dj = frag_specs[i]["d"], frag_specs[j]["d"]
+                old_ij = (
+                    _unary_energy(i, ti, di, cache_pts[i], cache_qs[i])
+                    + _unary_energy(j, tj, dj, cache_pts[j], cache_qs[j])
+                    + _pair_energy(
+                        i, cache_pts[i], cache_qs[i], cache_bbox[i],
+                        j, cache_pts[j], cache_qs[j], cache_bbox[j],
+                    )
                 )
-                cache_pts[j], cache_qs[j] = _orient_fragment_coords(
-                    frag_specs[j]["tpl"], frag_specs[j]["anchor_xy"], frag_specs[j]["theta"],
-                    frag_specs[j]["d"], lig_pts, l_bond,
-                )
+                for m in range(n_frags):
+                    if m != i and m != j:
+                        old_ij += _pair_energy(
+                            i, cache_pts[i], cache_qs[i], cache_bbox[i],
+                            m, cache_pts[m], cache_qs[m], cache_bbox[m],
+                        ) + _pair_energy(
+                            j, cache_pts[j], cache_qs[j], cache_bbox[j],
+                            m, cache_pts[m], cache_qs[m], cache_bbox[m],
+                        )
 
-    best_energy = _layout_energy()
+                new_pts_i, new_q_i = _orient_fragment_coords(
+                    frag_specs[i]["tpl"], anchors[i], tj, di, lig_pts, l_bond
+                )
+                new_pts_j, new_q_j = _orient_fragment_coords(
+                    frag_specs[j]["tpl"], anchors[j], ti, dj, lig_pts, l_bond
+                )
+                new_bb_i = _frag_bbox(new_pts_i, i)
+                new_bb_j = _frag_bbox(new_pts_j, j)
+
+                new_ij = (
+                    _unary_energy(i, tj, di, new_pts_i, new_q_i)
+                    + _unary_energy(j, ti, dj, new_pts_j, new_q_j)
+                    + _pair_energy(i, new_pts_i, new_q_i, new_bb_i, j, new_pts_j, new_q_j, new_bb_j)
+                )
+                for m in range(n_frags):
+                    if m != i and m != j:
+                        new_ij += _pair_energy(
+                            i, new_pts_i, new_q_i, new_bb_i,
+                            m, cache_pts[m], cache_qs[m], cache_bbox[m],
+                        ) + _pair_energy(
+                            j, new_pts_j, new_q_j, new_bb_j,
+                            m, cache_pts[m], cache_qs[m], cache_bbox[m],
+                        )
+
+                if new_ij < old_ij - 1e-6:
+                    frag_specs[i]["theta"], frag_specs[j]["theta"] = tj, ti
+                    cache_pts[i], cache_qs[i], cache_bbox[i] = new_pts_i, new_q_i, new_bb_i
+                    cache_pts[j], cache_qs[j], cache_bbox[j] = new_pts_j, new_q_j, new_bb_j
+                    best_energy += new_ij - old_ij
+
     if best_energy < 1e-4:
         return
 
     step_thetas = np.radians([-14.0, -6.0, 0.0, 6.0, 14.0])
     step_ds = np.array([-0.25, 0.0, 0.35], dtype=float) * l_bond
+    max_ang = math.radians(78.0)
 
     for _ in range(max_sweeps):
         improved = False
@@ -5598,31 +5774,46 @@ def _relax_2d_fragments(
             cur_d = spec["d"]
             min_d = max(1.8 * l_bond, spec["d_0"] - 0.35 * l_bond)
             max_d = spec["d_0"] + 2.4 * l_bond
+            cur_dev = abs(
+                math.atan2(
+                    math.sin(cur_th - spec["theta_init"]),
+                    math.cos(cur_th - spec["theta_init"]),
+                )
+            )
 
-            best_k = (cur_th, cur_d, cache_pts[k], cache_qs[k], best_energy)
+            cur_k_e = _elem_energy(k, cur_th, cur_d, cache_pts[k], cache_qs[k], cache_bbox[k])
+            best_k_e = cur_k_e
+            best_k = (cur_th, cur_d, cache_pts[k], cache_qs[k], cache_bbox[k])
+
             for dt in step_thetas:
                 cand_th = cur_th + float(dt)
-                dev = float(np.arctan2(
-                    np.sin(cand_th - spec["theta_init"]),
-                    np.cos(cand_th - spec["theta_init"]),
-                ))
-                if abs(dev) > np.radians(78.0):
+                dev = abs(
+                    math.atan2(
+                        math.sin(cand_th - spec["theta_init"]),
+                        math.cos(cand_th - spec["theta_init"]),
+                    )
+                )
+                if dev > max_ang and dev > cur_dev + 1e-9:
                     continue
                 for dd in step_ds:
                     if dt == 0.0 and dd == 0.0:
                         continue
                     cand_d = float(np.clip(cur_d + float(dd), min_d, max_d))
-                    spec["theta"] = cand_th
-                    spec["d"] = cand_d
-                    cache_pts[k], cache_qs[k] = _orient_fragment_coords(
-                        spec["tpl"], spec["anchor_xy"], cand_th, cand_d, lig_pts, l_bond
+                    if dt == 0.0 and abs(cand_d - cur_d) < 1e-12:
+                        continue
+                    cand_pts, cand_q = _orient_fragment_coords(
+                        spec["tpl"], anchors[k], cand_th, cand_d, lig_pts, l_bond
                     )
-                    e = _layout_energy()
-                    if e < best_k[4] - 1e-6:
-                        best_k = (cand_th, cand_d, cache_pts[k], cache_qs[k], e)
+                    cand_bb = _frag_bbox(cand_pts, k)
+                    cand_e = _elem_energy(k, cand_th, cand_d, cand_pts, cand_q, cand_bb)
+                    if cand_e < best_k_e - 1e-6:
+                        best_k_e = cand_e
+                        best_k = (cand_th, cand_d, cand_pts, cand_q, cand_bb)
                         improved = True
 
-            spec["theta"], spec["d"], cache_pts[k], cache_qs[k], best_energy = best_k
+            if best_k_e < cur_k_e - 1e-6:
+                spec["theta"], spec["d"], cache_pts[k], cache_qs[k], cache_bbox[k] = best_k
+                best_energy += best_k_e - cur_k_e
 
         if not improved or best_energy < 1e-4:
             break
@@ -5694,6 +5885,7 @@ def _build_hydrophobic_splines_and_labels(
     hydro_rows = [r for r in records if r["interaction_type"] == "Hydrophobic"]
     if not hydro_rows or n_heavy_lig == 0:
         return []
+    bond_px = max(float(bond_px), 1e-6)
 
     row_pts = [
         np.array([atom_pixels[i] for i in r["ligand_atom_indices"]], dtype=float)
@@ -5725,7 +5917,6 @@ def _build_hydrophobic_splines_and_labels(
                     stack.append(nxt)
         components.append(comp)
 
-    width, height = canvas_size
     lig_heavy_pts = np.array([atom_pixels[i] for i in range(n_heavy_lig)], dtype=float)
     lig_segs = [
         (
@@ -5753,23 +5944,13 @@ def _build_hydrophobic_splines_and_labels(
     )
 
     step = 4.0
-    if circle_obstacles is not None:
-        pad_g = 2.0 * bond_px
-        xs = np.arange(
-            float(lig_heavy_pts[:, 0].min()) - pad_g,
-            float(lig_heavy_pts[:, 0].max()) + pad_g + step,
-            step,
-            dtype=float,
-        )
-        ys = np.arange(
-            float(lig_heavy_pts[:, 1].min()) - pad_g,
-            float(lig_heavy_pts[:, 1].max()) + pad_g + step,
-            step,
-            dtype=float,
-        )
-    else:
-        xs = np.arange(0.0, width + step, step, dtype=float)
-        ys = np.arange(0.0, height + step, step, dtype=float)
+    pad_g = 2.0 * bond_px
+    x0 = math.floor((float(lig_heavy_pts[:, 0].min()) - pad_g) / step) * step
+    x1 = math.ceil((float(lig_heavy_pts[:, 0].max()) + pad_g) / step) * step + step
+    y0 = math.floor((float(lig_heavy_pts[:, 1].min()) - pad_g) / step) * step
+    y1 = math.ceil((float(lig_heavy_pts[:, 1].max()) + pad_g) / step) * step + step
+    xs = np.arange(x0, x1, step, dtype=float)
+    ys = np.arange(y0, y1, step, dtype=float)
     X, Y = np.meshgrid(xs, ys)
     grid_pts = np.column_stack([X.ravel(), Y.ravel()])
 
@@ -6196,111 +6377,192 @@ def _relax_2d_circles(
     and minimal connector crossings.
     """
     n_circ = len(circle_specs)
-    centers = [
-        spec["anchor_px"] + spec["d"] * np.array([math.cos(spec["theta"]), math.sin(spec["theta"])], dtype=float)
-        for spec in circle_specs
-    ]
+    if n_circ == 0:
+        return
 
-    def _circle_energy() -> float:
-        energy = 0.0
-        for i, spec_i in enumerate(circle_specs):
-            c_i = centers[i]
-            r_i = spec_i["radius"]
-            dtheta = math.atan2(
-                math.sin(spec_i["theta"] - spec_i["theta_pref"]),
-                math.cos(spec_i["theta"] - spec_i["theta_pref"]),
-            )
-            dd = (spec_i["d"] - spec_i["d_0"]) / max(l_bond, 1.0)
-            energy += (0.24 if spec_i["has_connector"] else 0.14) * (dtheta * dtheta) + 0.14 * (dd * dd)
+    l_bond = max(float(l_bond), 1e-6)
+    inv_scale = 1.0 / max(l_bond, 1.0)
+    lig_pts_arr = np.asarray(lig_pts_px, dtype=float).reshape(-1, 2)
 
-            pts_1 = c_i.reshape(1, 2)
-            d_bond = (
-                float(_point_to_segments_min_dist(pts_1, lig_bond_segs)[0])
-                if lig_bond_segs
-                else float(np.linalg.norm(lig_pts_px - c_i, axis=1).min())
-            )
-            d_atom = float(np.linalg.norm(lig_pts_px - c_i, axis=1).min())
-            d_lig = min(d_bond, d_atom)
-            req_lig = r_i + 0.70 * l_bond
-            if d_lig < req_lig:
-                pen = (req_lig - d_lig) / max(l_bond, 1.0)
-                energy += 45.0 * pen * pen
+    if lig_bond_segs:
+        b0_arr = np.array([p0 for p0, _ in lig_bond_segs], dtype=float)
+        b1_arr = np.array([p1 for _, p1 in lig_bond_segs], dtype=float)
+        ab_arr = b1_arr - b0_arr
+        ab2_arr = ab_arr[:, 0] ** 2 + ab_arr[:, 1] ** 2
+    else:
+        b0_arr = np.empty((0, 2), dtype=float)
+        b1_arr = np.empty((0, 2), dtype=float)
+        ab_arr = np.empty((0, 2), dtype=float)
+        ab2_arr = np.empty((0,), dtype=float)
 
-            for l_pt in spec_i["conn_targets"]:
+    centers_arr = np.array(
+        [
+            spec["anchor_px"]
+            + spec["d"] * np.array([math.cos(spec["theta"]), math.sin(spec["theta"])], dtype=float)
+            for spec in circle_specs
+        ],
+        dtype=float,
+    )
+    radii_arr = np.array([float(spec["radius"]) for spec in circle_specs], dtype=float)
+    targs_list = [spec["conn_targets"] for spec in circle_specs]
+    req_seg_arr = radii_arr + 0.30 * l_bond
+
+    def _unary_energy(i: int, theta_i: float, d_i: float, c_i: np.ndarray) -> float:
+        spec_i = circle_specs[i]
+        dtheta = math.atan2(
+            math.sin(theta_i - spec_i["theta_pref"]),
+            math.cos(theta_i - spec_i["theta_pref"]),
+        )
+        dd = (d_i - spec_i["d_0"]) * inv_scale
+        energy = (0.24 if spec_i["has_connector"] else 0.14) * (dtheta * dtheta) + 0.14 * (dd * dd)
+
+        if len(lig_pts_arr):
+            d_atom = float(math.sqrt(float(np.sum((lig_pts_arr - c_i) ** 2, axis=1).min())))
+        else:
+            d_atom = float("inf")
+        d_bond = _point_to_segs_min_dist_packed(c_i, b0_arr, ab_arr, ab2_arr) if len(b0_arr) else d_atom
+        d_lig = min(d_bond, d_atom)
+        req_lig = radii_arr[i] + 0.70 * l_bond
+        if d_lig < req_lig:
+            pen = (req_lig - d_lig) * inv_scale
+            energy += 45.0 * pen * pen
+
+        if len(b0_arr) and targs_list[i]:
+            for l_pt in targs_list[i]:
                 seg_a = l_pt + 0.18 * (c_i - l_pt)
-                for b0, b1 in lig_bond_segs:
-                    if _segments_intersect_2d(seg_a, c_i, b0, b1):
-                        energy += 95.0
-
-        for i in range(n_circ):
-            c_i = centers[i]
-            r_i = circle_specs[i]["radius"]
-            targs_i = circle_specs[i]["conn_targets"]
-            for j in range(i + 1, n_circ):
-                c_j = centers[j]
-                r_j = circle_specs[j]["radius"]
-                dist_ij = float(np.linalg.norm(c_i - c_j))
-                req_cc = r_i + r_j + 0.35 * l_bond
-                if dist_ij < req_cc:
-                    pen = (req_cc - dist_ij) / max(l_bond, 1.0)
-                    energy += 55.0 * pen * pen
-
-                targs_j = circle_specs[j]["conn_targets"]
-                if targs_i and targs_j:
-                    for p_i in targs_i:
-                        sa = p_i + 0.08 * (c_i - p_i)
-                        sb = p_i + 0.92 * (c_i - p_i)
-                        for p_j in targs_j:
-                            pa = p_j + 0.08 * (c_j - p_j)
-                            pb = p_j + 0.92 * (c_j - p_j)
-                            if _segments_intersect_2d(sa, sb, pa, pb):
-                                energy += 135.0
-
-            if targs_i:
-                segs_i = [(p_i, c_i) for p_i in targs_i]
-                for j in range(n_circ):
-                    if j == i:
-                        continue
-                    c_j = centers[j]
-                    r_j = circle_specs[j]["radius"]
-                    d_seg = float(_point_to_segments_min_dist(c_j.reshape(1, 2), segs_i)[0])
-                    req_seg = r_j + 0.30 * l_bond
-                    if d_seg < req_seg:
-                        pen = (req_seg - d_seg) / max(l_bond, 1.0)
-                        energy += 38.0 * pen * pen
-
+                energy += 95.0 * _count_segment_intersections_batch(seg_a, c_i, b0_arr, b1_arr)
         return energy
 
-    # Initial uncrossing swap for intersecting connected circle pairs
-    cur_energy = _circle_energy()
+    def _pair_single(i: int, c_i: np.ndarray, j: int, c_j: np.ndarray) -> float:
+        energy = 0.0
+        dist_ij = math.hypot(float(c_i[0] - c_j[0]), float(c_i[1] - c_j[1]))
+        req_cc = radii_arr[i] + radii_arr[j] + 0.35 * l_bond
+        if dist_ij < req_cc:
+            pen = (req_cc - dist_ij) * inv_scale
+            energy += 55.0 * pen * pen
+
+        targs_i, targs_j = targs_list[i], targs_list[j]
+        if targs_i and targs_j:
+            for p_i in targs_i:
+                sa = p_i + 0.08 * (c_i - p_i)
+                sb = p_i + 0.92 * (c_i - p_i)
+                for p_j in targs_j:
+                    pa = p_j + 0.08 * (c_j - p_j)
+                    pb = p_j + 0.92 * (c_j - p_j)
+                    if _segments_intersect_2d(sa, sb, pa, pb):
+                        energy += 135.0
+        if targs_i:
+            d_seg = min(_point_to_single_seg_dist_scalar(c_j, p_i, c_i) for p_i in targs_i)
+            if d_seg < req_seg_arr[j]:
+                pen = (req_seg_arr[j] - d_seg) * inv_scale
+                energy += 38.0 * pen * pen
+        if targs_j:
+            d_seg = min(_point_to_single_seg_dist_scalar(c_i, p_j, c_j) for p_j in targs_j)
+            if d_seg < req_seg_arr[i]:
+                pen = (req_seg_arr[i] - d_seg) * inv_scale
+                energy += 38.0 * pen * pen
+        return energy
+
+    def _pair_sum_for(k: int, c_k: np.ndarray, skip_idx: int = -1) -> float:
+        energy = 0.0
+        diffs = centers_arr - c_k
+        dists = np.hypot(diffs[:, 0], diffs[:, 1])
+        req_cc = radii_arr[k] + radii_arr + 0.35 * l_bond
+        mask = dists < req_cc
+        mask[k] = False
+        if skip_idx >= 0:
+            mask[skip_idx] = False
+        if mask.any():
+            pen = (req_cc[mask] - dists[mask]) * inv_scale
+            energy += 55.0 * float(np.dot(pen, pen))
+
+        targs_k = targs_list[k]
+        if targs_k:
+            min_d = np.full(n_circ, np.inf, dtype=float)
+            for p_k in targs_k:
+                min_d = np.minimum(min_d, _point_to_single_seg_dist(centers_arr, p_k, c_k))
+            m_seg = min_d < req_seg_arr
+            m_seg[k] = False
+            if skip_idx >= 0:
+                m_seg[skip_idx] = False
+            if m_seg.any():
+                pen = (req_seg_arr[m_seg] - min_d[m_seg]) * inv_scale
+                energy += 38.0 * float(np.dot(pen, pen))
+
+            segs_k = [(p_k + 0.08 * (c_k - p_k), p_k + 0.92 * (c_k - p_k)) for p_k in targs_k]
+            for j in range(n_circ):
+                if j == k or j == skip_idx or not targs_list[j]:
+                    continue
+                c_j = centers_arr[j]
+                for sa, sb in segs_k:
+                    for p_j in targs_list[j]:
+                        pa = p_j + 0.08 * (c_j - p_j)
+                        pb = p_j + 0.92 * (c_j - p_j)
+                        if _segments_intersect_2d(sa, sb, pa, pb):
+                            energy += 135.0
+
+        req_k = req_seg_arr[k]
+        for j in range(n_circ):
+            if j == k or j == skip_idx or not targs_list[j]:
+                continue
+            c_j = centers_arr[j]
+            d_seg = min(_point_to_single_seg_dist_scalar(c_k, p_j, c_j) for p_j in targs_list[j])
+            if d_seg < req_k:
+                pen = (req_k - d_seg) * inv_scale
+                energy += 38.0 * pen * pen
+        return energy
+
+    def _elem_energy(k: int, theta_k: float, d_k: float, c_k: np.ndarray) -> float:
+        return _unary_energy(k, theta_k, d_k, c_k) + _pair_sum_for(k, c_k)
+
+    def _total_energy() -> float:
+        e = 0.0
+        for i in range(n_circ):
+            e += _unary_energy(i, circle_specs[i]["theta"], circle_specs[i]["d"], centers_arr[i])
+            for j in range(i + 1, n_circ):
+                e += _pair_single(i, centers_arr[i], j, centers_arr[j])
+        return e
+
+    # Initial uncrossing swap for intersecting connected circle pairs (gated on strict energy improvement)
+    cur_energy = _total_energy()
     for i in range(n_circ):
-        if not circle_specs[i]["conn_targets"]:
+        if not targs_list[i]:
             continue
         for j in range(i + 1, n_circ):
-            if not circle_specs[j]["conn_targets"]:
+            if not targs_list[j]:
                 continue
-            p_i = circle_specs[i]["conn_targets"][0]
-            p_j = circle_specs[j]["conn_targets"][0]
-            sa = p_i + 0.08 * (centers[i] - p_i)
-            sb = p_i + 0.92 * (centers[i] - p_i)
-            pa = p_j + 0.08 * (centers[j] - p_j)
-            pb = p_j + 0.92 * (centers[j] - p_j)
-            if _segments_intersect_2d(sa, sb, pa, pb):
+            p_i = targs_list[i][0]
+            p_j = targs_list[j][0]
+            ci, cj = centers_arr[i], centers_arr[j]
+            if _segments_intersect_2d(
+                p_i + 0.08 * (ci - p_i),
+                p_i + 0.92 * (ci - p_i),
+                p_j + 0.08 * (cj - p_j),
+                p_j + 0.92 * (cj - p_j),
+            ):
                 ti, tj = circle_specs[i]["theta"], circle_specs[j]["theta"]
-                old_ci, old_cj = centers[i], centers[j]
-                circle_specs[i]["theta"], circle_specs[j]["theta"] = tj, ti
-                centers[i] = circle_specs[i]["anchor_px"] + circle_specs[i]["d"] * np.array(
-                    [math.cos(tj), math.sin(tj)], dtype=float
+                di, dj = circle_specs[i]["d"], circle_specs[j]["d"]
+                old_ij = (
+                    _unary_energy(i, ti, di, ci)
+                    + _unary_energy(j, tj, dj, cj)
+                    + _pair_sum_for(i, ci, skip_idx=j)
+                    + _pair_sum_for(j, cj, skip_idx=i)
+                    + _pair_single(i, ci, j, cj)
                 )
-                centers[j] = circle_specs[j]["anchor_px"] + circle_specs[j]["d"] * np.array(
-                    [math.cos(ti), math.sin(ti)], dtype=float
+                new_ci = circle_specs[i]["anchor_px"] + di * np.array([math.cos(tj), math.sin(tj)], dtype=float)
+                new_cj = circle_specs[j]["anchor_px"] + dj * np.array([math.cos(ti), math.sin(ti)], dtype=float)
+                new_ij = (
+                    _unary_energy(i, tj, di, new_ci)
+                    + _unary_energy(j, ti, dj, new_cj)
+                    + _pair_sum_for(i, new_ci, skip_idx=j)
+                    + _pair_sum_for(j, new_cj, skip_idx=i)
+                    + _pair_single(i, new_ci, j, new_cj)
                 )
-                swapped_e = _circle_energy()
-                if swapped_e < cur_energy - 1e-6:
-                    cur_energy = swapped_e
-                else:
-                    circle_specs[i]["theta"], circle_specs[j]["theta"] = ti, tj
-                    centers[i], centers[j] = old_ci, old_cj
+                if new_ij < old_ij - 1e-6:
+                    circle_specs[i]["theta"], circle_specs[j]["theta"] = tj, ti
+                    centers_arr[i] = new_ci
+                    centers_arr[j] = new_cj
+                    cur_energy += new_ij - old_ij
 
     phases = [
         (max(20, max_sweeps // 2), np.radians([-28.0, -14.0, -6.0, 0.0, 6.0, 14.0, 28.0]), np.array([-0.28, 0.0, 0.32, 0.65]) * l_bond),
@@ -6314,86 +6576,101 @@ def _relax_2d_circles(
                 spec = circle_specs[k]
                 cur_th = spec["theta"]
                 cur_d = spec["d"]
-                cur_c = centers[k]
+                cur_c = centers_arr[k].copy()
                 min_d = (1.95 if spec["has_connector"] else 1.35) * l_bond
                 max_d = spec["d_0"] + 2.8 * l_bond
                 max_ang = math.radians(95.0 if spec["has_connector"] else 150.0)
+                cur_dev = abs(
+                    math.atan2(
+                        math.sin(cur_th - spec["theta_pref"]),
+                        math.cos(cur_th - spec["theta_pref"]),
+                    )
+                )
 
-                best_state = (cur_th, cur_d, cur_c, cur_energy)
+                cur_k_e = _elem_energy(k, cur_th, cur_d, cur_c)
+                best_k_e = cur_k_e
+                best_state = (cur_th, cur_d, cur_c)
+
                 for dt in step_thetas:
                     cand_th = cur_th + float(dt)
-                    dev = math.atan2(
-                        math.sin(cand_th - spec["theta_pref"]),
-                        math.cos(cand_th - spec["theta_pref"]),
+                    dev = abs(
+                        math.atan2(
+                            math.sin(cand_th - spec["theta_pref"]),
+                            math.cos(cand_th - spec["theta_pref"]),
+                        )
                     )
-                    if abs(dev) > max_ang:
+                    if dev > max_ang and dev > cur_dev + 1e-9:
                         continue
                     u_cand = np.array([math.cos(cand_th), math.sin(cand_th)], dtype=float)
                     for dd in step_ds:
                         if dt == 0.0 and dd == 0.0:
                             continue
                         cand_d = float(np.clip(cur_d + float(dd), min_d, max_d))
-                        spec["theta"] = cand_th
-                        spec["d"] = cand_d
-                        centers[k] = spec["anchor_px"] + cand_d * u_cand
-                        cand_e = _circle_energy()
-                        if cand_e < best_state[3] - 1e-6:
-                            best_state = (cand_th, cand_d, centers[k], cand_e)
+                        if dt == 0.0 and abs(cand_d - cur_d) < 1e-12:
+                            continue
+                        cand_c = spec["anchor_px"] + cand_d * u_cand
+                        cand_e = _elem_energy(k, cand_th, cand_d, cand_c)
+                        if cand_e < best_k_e - 1e-6:
+                            best_k_e = cand_e
+                            best_state = (cand_th, cand_d, cand_c)
                             improved = True
 
-                spec["theta"], spec["d"], centers[k], cur_energy = best_state
+                if best_k_e < cur_k_e - 1e-6:
+                    spec["theta"], spec["d"], centers_arr[k] = best_state
+                    cur_energy += best_k_e - cur_k_e
             if not improved or cur_energy < 1e-4:
                 break
 
     # Final safety projection guaranteeing zero circle-ligand and circle-circle overlap in dense pockets
-    lig_center = lig_pts_px.mean(axis=0)
+    lig_center = lig_pts_arr.mean(axis=0) if len(lig_pts_arr) else np.zeros(2, dtype=float)
     for _ in range(60):
         moved = False
         for i in range(n_circ):
-            c_i = centers[i]
-            r_i = circle_specs[i]["radius"]
+            c_i = centers_arr[i]
+            r_i = radii_arr[i]
             req_atom = r_i + 0.42 * l_bond
-            diffs = c_i - lig_pts_px
-            dists = np.linalg.norm(diffs, axis=1)
-            min_idx = int(np.argmin(dists))
-            if dists[min_idx] < req_atom:
-                push_dir = diffs[min_idx]
-                nrm = float(np.linalg.norm(push_dir))
-                if nrm < 1e-6:
-                    push_dir = c_i - lig_center
+            if len(lig_pts_arr):
+                diffs = c_i - lig_pts_arr
+                dists = np.hypot(diffs[:, 0], diffs[:, 1])
+                min_idx = int(np.argmin(dists))
+                if dists[min_idx] < req_atom:
+                    push_dir = diffs[min_idx]
                     nrm = float(np.linalg.norm(push_dir))
-                u = (push_dir / nrm) if nrm > 1e-6 else np.array([0.0, -1.0], dtype=float)
-                centers[i] = c_i + (req_atom - float(dists[min_idx]) + 1.0) * u
-                moved = True
+                    if nrm < 1e-6:
+                        push_dir = c_i - lig_center
+                        nrm = float(np.linalg.norm(push_dir))
+                    u = (push_dir / nrm) if nrm > 1e-6 else np.array([0.0, -1.0], dtype=float)
+                    centers_arr[i] = c_i + (req_atom - float(dists[min_idx]) + 1.0) * u
+                    moved = True
 
-            if lig_bond_segs:
-                d_b = float(_point_to_segments_min_dist(centers[i].reshape(1, 2), lig_bond_segs)[0])
+            if len(b0_arr):
+                d_b = _point_to_segs_min_dist_packed(centers_arr[i], b0_arr, ab_arr, ab2_arr)
                 if d_b < req_atom:
-                    out_v = centers[i] - lig_center
+                    out_v = centers_arr[i] - lig_center
                     on = float(np.linalg.norm(out_v))
                     u = (out_v / on) if on > 1e-6 else np.array([0.0, -1.0], dtype=float)
-                    centers[i] = centers[i] + (req_atom - d_b + 1.0) * u
+                    centers_arr[i] = centers_arr[i] + (req_atom - d_b + 1.0) * u
                     moved = True
 
         for i in range(n_circ):
             for j in range(i + 1, n_circ):
-                diff_ij = centers[i] - centers[j]
-                dist_ij = float(np.linalg.norm(diff_ij))
-                req_cc = circle_specs[i]["radius"] + circle_specs[j]["radius"] + 0.16 * l_bond
+                diff_ij = centers_arr[i] - centers_arr[j]
+                dist_ij = math.hypot(float(diff_ij[0]), float(diff_ij[1]))
+                req_cc = radii_arr[i] + radii_arr[j] + 0.16 * l_bond
                 if dist_ij < req_cc:
                     if dist_ij > 1e-6:
                         u_ij = diff_ij / dist_ij
                     else:
                         u_ij = np.array([1.0, 0.0], dtype=float)
                     shift = 0.52 * (req_cc - dist_ij + 0.5) * u_ij
-                    centers[i] = centers[i] + shift
-                    centers[j] = centers[j] - shift
+                    centers_arr[i] = centers_arr[i] + shift
+                    centers_arr[j] = centers_arr[j] - shift
                     moved = True
         if not moved:
             break
 
     for i, spec in enumerate(circle_specs):
-        spec["center"] = centers[i]
+        spec["center"] = centers_arr[i].copy()
 
 
 def _draw_solid_arrow(
