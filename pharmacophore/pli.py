@@ -1066,6 +1066,7 @@ class PLI:
     def _records_to_pharmacophore(self) -> list:
         """Convert currently cached ``self._interaction_records`` into a pharmacophore feature list."""
         entry = self._ligand_entries[self._active_idx]
+        h2f = entry["heavy_to_full_idx"]
         lig_feats = self._get_ligand_features(entry)
         pos_atoms = set(lig_feats["pos_atoms"])
 
@@ -1109,8 +1110,9 @@ class PLI:
             if family == "Aromatic":
                 aromatic_atoms.update(atom_indices)
 
+            full_indices = tuple(h2f[i] for i in atom_indices)
             features_list.append(
-                [family, atom_indices, round(float(lx), 4), round(float(ly), 4), round(float(lz), 4)]
+                [family, full_indices, round(float(lx), 4), round(float(ly), 4), round(float(lz), 4)]
             )
 
         remaining_hydrophobes = sorted(hydrophobic_atoms - aromatic_atoms)
@@ -1118,10 +1120,11 @@ class PLI:
             lig_conf = self.ligand_no_h.GetConformer()
             for patch in _connected_atom_patches(self.ligand_no_h, remaining_hydrophobes):
                 coords = np.mean([lig_conf.GetAtomPosition(i) for i in patch], axis=0)
+                full_patch = tuple(h2f[i] for i in patch)
                 features_list.append(
                     [
                         "Hydrophobe",
-                        patch,
+                        full_patch,
                         round(float(coords[0]), 4),
                         round(float(coords[1]), 4),
                         round(float(coords[2]), 4),
@@ -1142,7 +1145,8 @@ class PLI:
             from the cached detection state).
 
         :return: list
-            List of ``[family: str, atom_indices: tuple, x: float, y: float, z: float]`` entries.
+            List of ``[family: str, atom_indices: tuple, x: float, y: float, z: float]`` entries where
+            ``atom_indices`` index ``self.ligand`` (matching ``Pharmacophore.calc_pharm(pli.ligand)``).
         """
         self._ensure_detected(**detect_kwargs)
         return self._records_to_pharmacophore()
@@ -1683,13 +1687,9 @@ class PLI:
                     ax.add_patch(
                         patches.Circle(p1, radius=dot_r, facecolor=line_color, edgecolor="none", zorder=5)
                     )
-                s0 = p0
-                if conn["prot_is_ring"]:
-                    s1 = p1
-                else:
-                    s0, s1 = _clip_segment_for_glyphs(p0, p1, 0.0, conn["prot_pad_px"])
-            else:
-                s0, s1 = _clip_segment_for_glyphs(p0, p1, conn["lig_pad_px"], conn["prot_pad_px"])
+            lig_pad = 0.0 if conn["lig_is_ring"] else conn["lig_pad_px"]
+            prot_pad = 0.0 if conn["prot_is_ring"] else conn["prot_pad_px"]
+            s0, s1 = _clip_segment_for_glyphs(p0, p1, lig_pad, prot_pad)
 
             if itype in ("HBond_Donor", "HBond_Acceptor"):
                 start, end = (s0, s1) if itype == "HBond_Donor" else (s1, s0)
@@ -3023,7 +3023,8 @@ class PLI:
                 if len(l_idxs) == 1:
                     polar_lig_heavy_atoms.add(l_idxs[0])
 
-                is_arom = itype == "Pi_Stacking" or (
+                is_arom_interaction = itype in ("Pi_Stacking", "Cation_Pi")
+                is_prot_arom_ring = itype == "Pi_Stacking" or (
                     itype == "Cation_Pi" and rec["protein_atom_name"] == "RING"
                 )
                 lig_is_ring = len(l_idxs) > 1
@@ -3036,7 +3037,7 @@ class PLI:
                     lig_pad_px = _atom_glyph_radius_px(mol_2d_final.GetAtomWithIdx(l_atom_idx), bond_px)
 
                 prot_ring_idxs = tpl["ring_indices"]
-                prot_is_ring = is_arom and prot_ring_idxs is not None
+                prot_is_ring = is_prot_arom_ring and prot_ring_idxs is not None
                 if prot_is_ring:
                     p_xy = tuple(np.mean([atom_pixels[offset + i] for i in prot_ring_idxs], axis=0))
                     prot_pad_px = 0.0
@@ -3049,7 +3050,7 @@ class PLI:
                 connectors.append(
                     {
                         "interaction_type": itype,
-                        "kind": "aromatic" if is_arom else "polar",
+                        "kind": "aromatic" if is_arom_interaction else "polar",
                         "lig_point": l_xy,
                         "prot_point": p_xy,
                         "lig_is_ring": lig_is_ring,
@@ -5183,6 +5184,44 @@ def _format_poseview_label(
     return f"{residue_name.upper()}{residue_number}{ins}{ch}"
 
 
+_AROMATIC_2D_SPECS: dict[str, tuple[str, tuple[int, ...]]] = {
+    "PHE": ("[*]c1ccccc1", (1, 2, 3, 4, 5, 6)),
+    "TYR": ("[*]c1ccc(O)cc1", (1, 2, 3, 4, 6, 7)),
+    "HIS": ("[*]c1c[nH]cn1", (1, 2, 3, 4, 5)),
+    "TRP": ("[*]c1c[nH]c2ccccc12", (4, 5, 6, 7, 8, 9)),
+}
+
+# (smiles, default_contact_idx, anchor_heavy_idx, aux_contacts) keyed by (canonical_res, donor_variant)
+_SIDECHAIN_2D_SPECS: dict[tuple[str, bool], tuple[str, int, int, dict[str, int]]] = {
+    ("LYS", True): ("[*]C[NH2+][H]", 3, 2, {"NZ": 3}),
+    ("LYS", False): ("[*]C[NH3+]", 2, 1, {"NZ": 2}),
+    ("ARG", True): ("[*]NC(=[NH2+])N[H]", 5, 4, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 5}),
+    ("ARG", False): ("[*]NC(=[NH2+])N", 3, 2, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 4}),
+    ("ASP", True): ("[*]C(=O)O[H]", 4, 3, {"OD1": 2, "OD2": 4}),
+    ("ASP", False): ("[*]C(=O)[O-]", 2, 1, {"OD1": 2, "OD2": 3}),
+    ("GLU", True): ("[*]C(=O)O[H]", 4, 3, {"OE1": 2, "OE2": 4}),
+    ("GLU", False): ("[*]C(=O)[O-]", 2, 1, {"OE1": 2, "OE2": 3}),
+    ("ASN", True): ("[*]C(=O)N([H])[H]", 4, 3, {"OD1": 2, "ND2": 4}),
+    ("ASN", False): ("[*]C(=O)N", 2, 1, {"OD1": 2, "ND2": 3}),
+    ("GLN", True): ("[*]C(=O)N([H])[H]", 4, 3, {"OE1": 2, "NE2": 4}),
+    ("GLN", False): ("[*]C(=O)N", 2, 1, {"OE1": 2, "NE2": 3}),
+    ("SER", True): ("[*]CO[H]", 3, 2, {"OG": 3}),
+    ("SER", False): ("[*]CO", 2, 1, {"OG": 2}),
+    ("THR", True): ("[*]CO[H]", 3, 2, {"OG1": 3}),
+    ("THR", False): ("[*]CO", 2, 1, {"OG1": 2}),
+    ("CYS", True): ("[*]CS[H]", 3, 2, {"SG": 3}),
+    ("CYS", False): ("[*]CS", 2, 1, {"SG": 2}),
+    ("MET", True): ("[*]CSC", 2, 1, {"SD": 2}),
+    ("MET", False): ("[*]CSC", 2, 1, {"SD": 2}),
+    ("TYR", True): ("[*]c1ccc(O[H])cc1", 6, 5, {"OH": 6}),
+    ("TYR", False): ("[*]c1ccc(O)cc1", 5, 4, {"OH": 5}),
+    ("HIS", True): ("[*]c1c[n]([H])cn1", 4, 3, {"NE2": 4, "ND1": 6}),
+    ("HIS", False): ("[*]c1c[nH]cn1", 5, 1, {"NE2": 3, "ND1": 5}),
+    ("TRP", True): ("[*]c1c[n]([H])c2ccccc12", 4, 3, {"NE1": 4}),
+    ("TRP", False): ("[*]c1c[n]([H])c2ccccc12", 4, 3, {"NE1": 4}),
+}
+
+
 def _build_residue_2d_template(
     residue_name: str,
     res_label: str,
@@ -5195,9 +5234,10 @@ def _build_residue_2d_template(
     Build a 2D RDKit mini-structure template representing an interacting amino acid residue, water, or metal.
     """
     canon = AMINO_ACID_ALIASES.get(residue_name.upper(), residue_name.upper())
+    pname = str(protein_atom_name or "").strip().upper()
     is_prot_donor = interaction_type == "HBond_Acceptor"
     is_arom = interaction_type == "Pi_Stacking" or (
-        interaction_type == "Cation_Pi" and protein_atom_name == "RING"
+        interaction_type == "Cation_Pi" and pname == "RING"
     )
 
     contact_idx: Optional[int] = None
@@ -5209,94 +5249,36 @@ def _build_residue_2d_template(
     aux_contacts: dict[str, int] = {}
 
     if canon in WATER_RESIDUES:
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx, stub_idx = "[H]O[H]", 0, 1, 2
-        else:
-            smi, contact_idx, anchor_heavy_idx, stub_idx = "O", 0, 0, 0
+        smi, contact_idx, anchor_heavy_idx, stub_idx = (
+            ("[H]O[H]", 0, 1, 2) if is_prot_donor else ("O", 0, 0, 0)
+        )
     elif canon in METAL_RESIDUES:
         smi, contact_idx, anchor_heavy_idx, stub_idx = "[*]", 0, 0, 0
         label_map = {0: res_label}
     elif is_backbone:
-        if is_prot_donor or protein_atom_name == "N":
-            smi = "[*]C(=O)[CH]([*])N([*])[H]"
-            contact_idx, anchor_heavy_idx, stub_idx = 7, 5, 4
-            label_map = {0: "R", 4: res_label, 6: "R"}
-            wedge_bond = (3, 4)
+        stub_idx = 4
+        label_map = {0: "R", 4: res_label, 6: "R"}
+        wedge_bond = (3, 4)
+        if is_prot_donor:
+            smi, contact_idx, anchor_heavy_idx = "[*]C(=O)[CH]([*])N([*])[H]", 7, 5
             aux_contacts = {"N": 7, "O": 2}
         else:
             smi = "[*]C(=O)[CH]([*])N[*]"
-            contact_idx, anchor_heavy_idx, stub_idx = 2, 1, 4
-            label_map = {0: "R", 4: res_label, 6: "R"}
-            wedge_bond = (3, 4)
+            contact_idx, anchor_heavy_idx = (5, 3) if pname == "N" else (2, 1)
             aux_contacts = {"O": 2, "N": 5}
     elif is_arom:
-        arom_specs = {
-            "PHE": ("[*]c1ccccc1", (1, 2, 3, 4, 5, 6)),
-            "TYR": ("[*]c1ccc(O)cc1", (1, 2, 3, 4, 6, 7)),
-            "HIS": ("[*]c1c[nH]cn1", (1, 2, 3, 4, 5)),
-            "TRP": ("[*]c1c[nH]c2ccccc12", (4, 5, 6, 7, 8, 9)),
-        }
-        smi, ring_indices = arom_specs.get(canon, arom_specs["PHE"])
-        stub_idx = 0
-        label_map = {0: res_label}
-    elif canon == "LYS":
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]C[NH2+][H]", 3, 2
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]C[NH3+]", 2, 1
-        label_map = {0: res_label}
-    elif canon == "ARG":
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]NC(=[NH2+])N[H]", 5, 4
-            aux_contacts = {"NE": 1, "NH1": 3, "NH2": 5}
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]NC(=[NH2+])N", 3, 2
-            aux_contacts = {"NE": 1, "NH1": 3, "NH2": 4}
-        label_map = {0: res_label}
-    elif canon in ("ASP", "GLU"):
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]C(=O)O[H]", 4, 3
-        else:
-            smi = "[*]C(=O)[O-]"
-            contact_idx = 3 if interaction_type == "Ionic" else 2
-            anchor_heavy_idx = 1
-            aux_contacts = {"OD1": 2, "OD2": 3, "OE1": 2, "OE2": 3}
-        label_map = {0: res_label}
-    elif canon in ("ASN", "GLN"):
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]C(=O)N([H])[H]", 4, 3
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]C(=O)N", 2, 1
-        label_map = {0: res_label}
-    elif canon in ("SER", "THR"):
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]CO[H]", 3, 2
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]CO", 2, 1
-        label_map = {0: res_label}
-    elif canon == "CYS":
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]CS[H]", 3, 2
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]CS", 2, 1
-        label_map = {0: res_label}
-    elif canon == "TYR":
-        if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]c1ccc(O[H])cc1", 6, 5
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]c1ccc(O)cc1", 5, 4
-        label_map = {0: res_label}
-    elif canon == "HIS":
-        if is_prot_donor or interaction_type == "Ionic":
-            smi, contact_idx, anchor_heavy_idx = "[*]c1c[n]([H])cn1", 4, 3
-        else:
-            smi, contact_idx, anchor_heavy_idx = "[*]c1c[nH]cn1", 5, 1
-        label_map = {0: res_label}
-    elif canon == "TRP":
-        smi, contact_idx, anchor_heavy_idx = "[*]c1c[n]([H])c2ccccc12", 4, 3
+        smi, ring_indices = _AROMATIC_2D_SPECS.get(canon, _AROMATIC_2D_SPECS["PHE"])
         label_map = {0: res_label}
     else:
-        smi, contact_idx, anchor_heavy_idx = "[*]C", 1, 0
+        donor_variant = is_prot_donor or (canon == "HIS" and interaction_type == "Ionic")
+        spec = _SIDECHAIN_2D_SPECS.get((canon, donor_variant))
+        if spec is not None:
+            smi, contact_idx, anchor_heavy_idx, aux_spec = spec
+            aux_contacts = dict(aux_spec)
+            if canon in ("ASP", "GLU") and not donor_variant and interaction_type == "Ionic":
+                contact_idx = 3
+        else:
+            smi, contact_idx, anchor_heavy_idx = "[*]C", 1, 0
         label_map = {0: res_label}
 
     ps = Chem.SmilesParserParams()
@@ -5355,17 +5337,18 @@ def _resolve_template_contact_idx(tpl: dict, rec: dict) -> int:
     """Resolve the local fragment atom index corresponding to a contact record."""
     if tpl["contact_idx"] is None:
         return 0
-    if (
-        rec.get("interaction_type") == "Ionic"
-        and tpl.get("anchor_heavy_idx") is not None
-        and tpl["mol"].GetAtomWithIdx(int(tpl["contact_idx"])).GetAtomicNum() == 1
-    ):
-        return int(tpl["anchor_heavy_idx"])
     aux = tpl.get("aux_contacts", {})
-    pname = rec.get("protein_atom_name", "")
-    if pname in aux:
-        return aux[pname]
-    return int(tpl["contact_idx"])
+    pname = str(rec.get("protein_atom_name", "") or "").strip().upper()
+    idx = int(aux[pname]) if pname in aux else int(tpl["contact_idx"])
+    if rec.get("interaction_type") != "HBond_Acceptor":
+        atom = tpl["mol"].GetAtomWithIdx(idx)
+        if atom.GetAtomicNum() == 1:
+            heavy_nbrs = [nbr.GetIdx() for nbr in atom.GetNeighbors() if nbr.GetAtomicNum() > 1]
+            if heavy_nbrs:
+                return int(heavy_nbrs[0])
+            if tpl.get("anchor_heavy_idx") is not None:
+                return int(tpl["anchor_heavy_idx"])
+    return idx
 
 
 def _rotate_translate_2d(
