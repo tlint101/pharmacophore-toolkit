@@ -2,6 +2,7 @@ import io
 import math
 import os
 import re
+import warnings
 import pandas as pd
 import numpy as np
 import py3Dmol
@@ -48,6 +49,23 @@ def _cliff_atom_roles(atom: Chem.Atom) -> tuple[bool, bool]:
     return donor, acceptor
 
 
+_NON_PSCALE_UNITS: frozenset[str] = frozenset({"%", "pct", "percent", "raw"})
+
+
+def _parse_smiles_or_raise(smi, row_idx: int, col_name: str) -> Chem.Mol:
+    """Parse a SMILES string into an RDKit ``Mol``, raising ``ValueError`` if invalid."""
+    if not isinstance(smi, str) or not smi.strip():
+        raise ValueError(
+            f"Invalid SMILES at row {row_idx} in column {col_name!r}: {smi!r}."
+        )
+    mol = Chem.MolFromSmiles(smi)
+    if mol is None:
+        raise ValueError(
+            f"Could not parse SMILES at row {row_idx} in column {col_name!r}: {smi!r}."
+        )
+    return mol
+
+
 def _resolve_name_col(data: pd.DataFrame, name_col: Optional[str] = None) -> Optional[str]:
     """Return the compound-identifier column name in ``data``, or ``None`` if unavailable."""
     if name_col is not None:
@@ -65,6 +83,7 @@ class SAR:
                  type: str = "jupyter", name_col: Optional[str] = None):
         """
         Shared functions for the SAR() class.
+
         :param data: pd.DataFrame
             A DataFrame containing the SMILES and activity of each molecule.
         :param smi_col: str
@@ -80,10 +99,9 @@ class SAR:
             Optional column name containing compound identifiers. Auto-detects 'name', 'chembl_id',
             'mol_name', 'compound', or 'id' when omitted.
         """
-        # check type
-        if type.lower() not in ("jupyter", "marimo"):
+        if not isinstance(type, str) or type.strip().lower() not in ("jupyter", "marimo"):
             raise ValueError("Only 'jupyter' or 'marimo' accepted!")
-        self.type = type.lower()
+        self.type = type.strip().lower()
 
         self.atom_difference = None
         self.mols: Optional[list[Chem.Mol]] = None
@@ -93,16 +111,20 @@ class SAR:
         self.smi_col = smi_col
         self.act_col = act_col
         self.units = units
-        self.name_col = _resolve_name_col(data, name_col)
+
+        df = data.copy()
+        self.name_col = _resolve_name_col(df, name_col)
 
         # coerce activity column to float
-        coerced = coerce_activity_array(data[act_col])
-        data[act_col] = coerced
+        coerced = coerce_activity_array(df[act_col])
+        df[act_col] = coerced
 
-        # calculate and add pIC50 and append to data
-        pIC = _to_pscale(coerced.tolist(), units)
-        data['pIC50'] = pIC
-        self.data = data
+        # calculate standardized higher-is-better potency
+        potency = _to_pscale(coerced.tolist(), units)
+        self._activities = np.asarray(potency, dtype=np.float64)
+        if units.strip().lower() not in _NON_PSCALE_UNITS and "pIC50" not in df.columns:
+            df["pIC50"] = potency
+        self.data = df
 
     def _active_name_col(self) -> Optional[str]:
         """Return the active compound-identifier column in ``self.data``, or ``None`` if unavailable."""
@@ -112,49 +134,47 @@ class SAR:
             return "name"
         return None
 
-    # todo add different fp types?
-    def calc_LiPE(self, smi_col: Optional[list] = None, act_col: Optional[list] = None):
+    def calc_LiPE(self, smi_col: Optional[str] = None, act_col: Optional[str] = None):
         """
-        Calculate the Lipophilic Efficiency (LiPE) for a query molecule. The LiPE is calculated as LipE = pIC50 - LogP
-        :param smi_col: Optional[list]
-            Designate the smiles cols.
-        :param act_col: Optional[list]
-            Designate the activities cols.
-        :return:
+        Calculate the Lipophilic Efficiency (LiPE) for each molecule as ``LiPE = pActivity - LogP``.
+
+        :param smi_col: Optional[str]
+            Column name containing SMILES strings. Defaults to ``self.smi_col``.
+        :param act_col: Optional[str]
+            Deprecated and ignored. ``calc_LiPE()`` always uses the standardized potency computed in
+            ``SAR(..., act_col=..., units=...)``.
+        :return: pd.DataFrame
+            ``self.data`` with an added ``'LiPE'`` column.
         """
-        global smi_list
+        if self.units.strip().lower() in _NON_PSCALE_UNITS:
+            raise ValueError(
+                f"calc_LiPE() requires concentration or p-scale units (got units={self.units!r}); "
+                "LiPE = pActivity - LogP is not defined for percentage or raw scales."
+            )
+        if act_col is not None:
+            warnings.warn(
+                "The 'act_col' parameter of SAR.calc_LiPE() is deprecated and ignored; "
+                "calc_LiPE() always uses the standardized potency from SAR(..., act_col=..., units=...).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if smi_col is None:
             smi_col = self.smi_col
-        if act_col is None:
-            act_col = self.act_col
 
         data = self.data
         smi_list = data[smi_col].tolist()
-        pIC50_list = data['pIC50'].tolist()
+        potency_list = self._activities.tolist()
 
-        # calculate LogP
-        logp = []
-        for x in smi_list:
-            mol = Chem.MolFromSmiles(x)
-            calc_logp = MolLogP(mol)
-            logp.append(calc_logp)
-
-        # calculate LiPE
-        LiPE = []
-        for x, y in zip(pIC50_list, logp):
-            calc_LiPE = x - y
-            # result = np.round(calc_LiPE, decimals=3)
-            # LiPE.append(float(result))
-            LiPE.append(calc_LiPE)
-
-        data["LiPE"] = LiPE
-        self.data = data
-
+        logp = [
+            MolLogP(_parse_smiles_or_raise(smi, row_idx, smi_col))
+            for row_idx, smi in enumerate(smi_list)
+        ]
+        data["LiPE"] = [p - lp for p, lp in zip(potency_list, logp)]
         return self.data
 
     def get_sali(
         self,
-        smi_col: Optional[list] = None,
+        smi_col: Optional[str] = None,
         bits: int = 1024,
         radius: int = 2,
         type: str = 'morgan',
@@ -162,8 +182,9 @@ class SAR:
     ):
         """
         Calculate the Structure-Activity Landscape Index (SALI) between every pair of molecules.
-        :param smi_col: Optional[list]
-            Designate the smiles cols.
+
+        :param smi_col: Optional[str]
+            Column name containing SMILES strings. Defaults to ``self.smi_col``.
         :param bits: int
             Fingerprint size in bits. This param is ignored if 'maccs' is used.
         :param radius: int
@@ -183,12 +204,13 @@ class SAR:
 
         data = self.data
         smi_list = data[smi_col].tolist()
-        pIC50_list = data['pIC50'].tolist()
+        potency_list = self._activities.tolist()
 
-        # add fp col
-        mol_list = [Chem.MolFromSmiles(x) for x in smi_list]
-        data['fp'] = [_calculate_fingerprint(x, fp_type=type, radius=radius, fpSize=bits) for x in mol_list]
-        fp_list = data['fp'].tolist()
+        mol_list = [
+            _parse_smiles_or_raise(smi, row_idx, smi_col)
+            for row_idx, smi in enumerate(smi_list)
+        ]
+        fp_list = [_calculate_fingerprint(mol, fp_type=type, radius=radius, fpSize=bits) for mol in mol_list]
 
         id_col = self._active_name_col()
         if id_col is not None:
@@ -199,19 +221,19 @@ class SAR:
         col_prefix, metric = _resolve_assay_metric(assay=assay, units=self.units)
 
         sal_list = []
-        for i, fp in enumerate(data.fp):
+        for i, fp in enumerate(fp_list):
             sim_list = DataStructs.BulkTanimotoSimilarity(fp, fp_list)
             for j in range(0, i):
-                if pIC50_list[i] >= pIC50_list[j]:
+                if potency_list[i] >= potency_list[j]:
                     hi, lo = i, j
                 else:
                     hi, lo = j, i
 
-                delta = abs(pIC50_list[hi] - pIC50_list[lo])
+                delta = abs(potency_list[hi] - potency_list[lo])
                 sim = sim_list[j]
                 sal_list.append(
                     [mol_names[hi], mol_names[lo], sim, delta / (1 - sim + 0.001), smi_list[hi], smi_list[lo],
-                     pIC50_list[hi], pIC50_list[lo]])
+                     potency_list[hi], potency_list[lo]])
 
         sal_df = pd.DataFrame(
             sal_list,
