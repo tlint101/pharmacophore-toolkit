@@ -16,11 +16,19 @@ from PIL import Image
 from collections import defaultdict
 from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
 from pharmacophore._utils import (
-    coincident_feature_wedges,
+    create_cairo_drawer,
     import_marimo,
     json_for_script,
     resolve_color_palette,
-    rgb_to_hex,
+)
+from pharmacophore._view3d import (
+    ADD_WEDGE_JS,
+    THREEDMOL_SCRIPT_TAG,
+    _css_color,
+    build_sphere_wedge_mesh as _build_sphere_wedge_mesh,
+    build_view_feature_specs as _build_view_feature_specs,
+    marimo_snapshot_and_pan_js,
+    marimo_standard_toolbar_html,
 )
 from pharmacophore.pharmacophore import Pharmacophore
 from rdkit import Chem
@@ -104,7 +112,7 @@ class Draw:
                     atom_highlights[atom_id].append(feat_color)
                     highlight_rads[atom_id] = highlight_radius
 
-        drawer = rdMolDraw2D.MolDraw2DCairo(800, 800)
+        drawer = create_cairo_drawer(800, 800)
 
         # set drawing options
         # Use black for all elements
@@ -279,7 +287,7 @@ class Draw:
                 raise ValueError("Only three colors are accepted!")
             cmap = LinearSegmentedColormap.from_list("custom_similarity_colors", cmap)
 
-        d = Chem.Draw.MolDraw2DCairo(400, 400)
+        d = create_cairo_drawer(400, 400)
         fpgen = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=nbits)
         _, maxWeight = SimilarityMaps.GetSimilarityMapForFingerprintGenerator(refMol=refmol, probeMol=querymol,
                                                                               fpg=fpgen, useCounts=(fpType == "count"),
@@ -552,30 +560,14 @@ class View:
             })
 
         width, height = window
-        sel_style = ' style="display:none"' if len(data) <= 1 else ""
+        toolbar_html = marimo_standard_toolbar_html(hide_selector=len(data) <= 1)
+        controls_js = marimo_snapshot_and_pan_js(
+            r'PREFIX + "_" + DATA[+sel.value].name.replace(/\s+/g, "_") + ".png"',
+        )
 
         html = f"""
-        <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
-        <div style="font:13px sans-serif;display:flex;gap:8px;align-items:center;margin-bottom:8px">
-          <select id="sel"{sel_style}></select>
-          <select id="scale" title="Export resolution">
-            <option value="1">1x</option><option value="2" selected>2x</option><option value="4">4x</option>
-          </select>
-          <label><input type="checkbox" id="transparent"> transparent</label>
-          <span style="display:inline-flex;gap:2px">
-            <button data-pan="-20,0">&larr;</button><button data-pan="20,0">&rarr;</button>
-            <button data-pan="0,-20">&uarr;</button><button data-pan="0,20">&darr;</button>
-            <button id="recenter" title="Recenter">&#8982;</button>
-          </span>
-          <button id="shot" title="Save PNG" style="display:flex;align-items:center;justify-content:center;
-                  width:28px;height:28px;padding:0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#fff">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-              <polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
-            </svg>
-          </button>
-        </div>
+        {THREEDMOL_SCRIPT_TAG}
+        {toolbar_html}
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
         <script>
         const DATA = {json_for_script(data)};
@@ -586,28 +578,7 @@ class View:
         DATA.forEach((d, i) => sel.add(new Option(d.name, i)));
         const viewer = $3Dmol.createViewer(box, {{backgroundColor: "white"}});
 
-        function addWedge(viewer, f) {{
-          const nLat = 14, nLon = 12, stride = nLon + 1;
-          const verts = [], norms = [], faces = [];
-          for (let i = 0; i <= nLat; i++) {{
-            const th = Math.PI * i / nLat, st = Math.sin(th), ct = Math.cos(th);
-            for (let j = 0; j <= nLon; j++) {{
-              const ph = f.phi0 + (f.phi1 - f.phi0) * j / nLon;
-              const nx = st * Math.sin(ph), ny = ct, nz = st * Math.cos(ph);
-              verts.push(new $3Dmol.Vector3(f.x + f.radius * nx, f.y + f.radius * ny, f.z + f.radius * nz));
-              norms.push(new $3Dmol.Vector3(nx, ny, nz));
-            }}
-          }}
-          for (let i = 0; i < nLat; i++) {{
-            for (let j = 0; j < nLon; j++) {{
-              const v00 = i * stride + j, v10 = (i + 1) * stride + j;
-              const v11 = (i + 1) * stride + (j + 1), v01 = i * stride + (j + 1);
-              if (i > 0) faces.push(v00, v11, v01);
-              if (i < nLat - 1) faces.push(v00, v10, v11);
-            }}
-          }}
-          viewer.addCustom({{vertexArr: verts, normalArr: norms, faceArr: faces, color: f.color, opacity: f.opacity}});
-        }}
+        {ADD_WEDGE_JS}
 
         function render(i) {{
           const d = DATA[i];
@@ -631,122 +602,12 @@ class View:
           viewer.zoomTo(); viewer.render();
         }}
 
-        function snapshot() {{
-          const scale = +document.getElementById("scale").value;
-          const transparent = document.getElementById("transparent").checked;
-          const w = box.style.width, h = box.style.height;
-          if (transparent) viewer.setBackgroundColor(0xffffff, 0);
-          if (scale !== 1) {{
-            box.style.width = parseInt(w) * scale + "px";
-            box.style.height = parseInt(h) * scale + "px";
-            viewer.resize();
-          }}
-          viewer.render();
-          const uri = viewer.pngURI();
-          if (transparent) viewer.setBackgroundColor("white");
-          if (scale !== 1) {{ box.style.width = w; box.style.height = h; viewer.resize(); }}
-          viewer.render();
-          const a = document.createElement("a");
-          a.href = uri;
-          a.download = PREFIX + "_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
-          document.body.appendChild(a); a.click(); a.remove();
-        }}
-
-        document.querySelectorAll("[data-pan]").forEach(b => b.onclick = () => {{
-          const [dx, dy] = b.dataset.pan.split(",").map(Number);
-          viewer.translate(dx, dy, 200);
-        }});
-        document.getElementById("recenter").onclick = () => viewer.zoomTo();
+        {controls_js}
         sel.onchange = e => render(+e.target.value);
-        document.getElementById("shot").onclick = snapshot;
         render(0);
         </script>"""
 
         return mo.iframe(html, height=f"{height + 110}px")
-
-
-def _build_sphere_wedge_mesh(
-    cx: float,
-    cy: float,
-    cz: float,
-    radius: float,
-    phi0: float,
-    phi1: float,
-    n_lat: int = 14,
-    n_lon: int = 12,
-) -> dict:
-    """Build vertex, normal, and outward triangle face arrays for a spherical wedge."""
-    verts: list[dict[str, float]] = []
-    norms: list[dict[str, float]] = []
-    faces: list[int] = []
-    stride = n_lon + 1
-    for i in range(n_lat + 1):
-        theta = math.pi * i / n_lat
-        st, ct = math.sin(theta), math.cos(theta)
-        for j in range(n_lon + 1):
-            phi = phi0 + (phi1 - phi0) * j / n_lon
-            nx, ny, nz = st * math.sin(phi), ct, st * math.cos(phi)
-            verts.append({
-                "x": round(cx + radius * nx, 5),
-                "y": round(cy + radius * ny, 5),
-                "z": round(cz + radius * nz, 5),
-            })
-            norms.append({"x": round(nx, 5), "y": round(ny, 5), "z": round(nz, 5)})
-
-    for i in range(n_lat):
-        for j in range(n_lon):
-            v00 = i * stride + j
-            v10 = (i + 1) * stride + j
-            v11 = (i + 1) * stride + (j + 1)
-            v01 = i * stride + (j + 1)
-            if i > 0:
-                faces.extend([v00, v11, v01])
-            if i < n_lat - 1:
-                faces.extend([v00, v10, v11])
-
-    return {"vertexArr": verts, "normalArr": norms, "faceArr": faces}
-
-
-def _build_view_feature_specs(feats: list, colors: dict) -> list[dict]:
-    """
-    Build sphere/wedge parameters and screen-space label offsets for View rendering. If atom belongs to multiple types,
-    split sphere into equal wedges with vertically stacked screenOffset labels.
-    """
-    wedges = coincident_feature_wedges(feats)
-
-    specs: list[dict] = []
-    for feat, (rank, k, phi0, phi1) in zip(feats, wedges):
-        label = str(feat[0])
-        x, y, z = float(feat[2]), float(feat[3]), float(feat[4])
-        offset_y = 0 if k == 1 else int(round((rank - 0.5 * (k - 1)) * 26))
-
-        raw_color = colors.get(label)
-        if raw_color is None:
-            raw_color = "gray"
-
-        specs.append({
-            "label": label,
-            "x": x,
-            "y": y,
-            "z": z,
-            "color": _css_color(raw_color),
-            "radius": 0.5,
-            "opacity": 0.9,
-            "phi0": phi0,
-            "phi1": phi1,
-            "screenOffsetY": offset_y,
-        })
-    return specs
-
-
-def _css_color(c):
-    """
-    Support function for _marimo. Converts color for css.  Accept 'royalblue', '#4169e1' or an (r, g, b) float tuple
-    from color_convert.
-    """
-    if isinstance(c, (tuple, list)):
-        return rgb_to_hex(c)
-    return c
 
 
 def _median_bond_length(mol: Chem.Mol):

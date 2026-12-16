@@ -39,6 +39,11 @@ from pharmacophore._utils import (
     strip_hs_with_index_map,
     to_pscale,
 )
+from pharmacophore._view3d import (
+    THREEDMOL_SCRIPT_TAG,
+    marimo_export_controls_html,
+    marimo_snapshot_and_pan_js,
+)
 from pharmacophore.sar import _calculate_fingerprint, _resolve_name_col
 
 _CLIFF_LAYERS = ("ElecPos", "ElecNeg", "HydroFav", "StericUnfav")
@@ -2149,9 +2154,14 @@ class Cliffs:
         }
         width, height = window
         safe_prefix = sanitize_pymol_name(prefix, fallback="cliffs")
+        export_controls_html = marimo_export_controls_html(icon_button=False)
+        controls_js = marimo_snapshot_and_pan_js(
+            r'PREFIX + "_" + MOLS[+molSel.value].name.replace(/\s+/g, "_") + ".png"',
+            recenter_target="{model: -1}",
+        )
 
         return f"""
-        <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
+        {THREEDMOL_SCRIPT_TAG}
         <div style="font:13px sans-serif;display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
           <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
             <select id="molSel"></select>
@@ -2161,16 +2171,7 @@ class Cliffs:
             </select>
             <label>Iso <input id="iso" type="range" min="0.10" max="0.90" step="0.05" value="{init_isolevel:.2f}" style="width:85px"><span id="isoVal">{init_isolevel:.2f}</span></label>
             <label>Opacity <input id="opa" type="range" min="0.15" max="0.95" step="0.05" value="{init_opacity:.2f}" style="width:75px"><span id="opaVal">{init_opacity:.2f}</span></label>
-            <select id="scale" title="Export resolution">
-              <option value="1">1x</option><option value="2" selected>2x</option><option value="4">4x</option>
-            </select>
-            <label><input type="checkbox" id="transparent"> transparent</label>
-            <span style="display:inline-flex;gap:2px">
-              <button data-pan="-20,0">&larr;</button><button data-pan="20,0">&rarr;</button>
-              <button data-pan="0,-20">&uarr;</button><button data-pan="0,20">&darr;</button>
-              <button id="recenter" title="Recenter">&#8982;</button>
-            </span>
-            <button id="shot" title="Save PNG" style="cursor:pointer;padding:2px 8px;border:1px solid #ccc;border-radius:4px;background:#fff">PNG</button>
+            {export_controls_html}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
             <label><input type="checkbox" class="lyr" value="ElecPos" {"checked" if "ElecPos" in init_layers else ""}> <span style="color:{hex_map['ElecPos']}">&#9632;</span> ElecPos</label>
@@ -2265,37 +2266,11 @@ class Cliffs:
           viewer.render();
         }}
 
-        function snapshot() {{
-          const scale = +document.getElementById("scale").value;
-          const transparent = document.getElementById("transparent").checked;
-          const w = box.style.width, h = box.style.height;
-          if (transparent) viewer.setBackgroundColor(0xffffff, 0);
-          if (scale !== 1) {{
-            box.style.width = parseInt(w) * scale + "px";
-            box.style.height = parseInt(h) * scale + "px";
-            viewer.resize();
-          }}
-          viewer.render();
-          const uri = viewer.pngURI();
-          if (transparent) viewer.setBackgroundColor("white");
-          if (scale !== 1) {{ box.style.width = w; box.style.height = h; viewer.resize(); }}
-          viewer.render();
-          const a = document.createElement("a");
-          a.href = uri;
-          a.download = PREFIX + "_" + MOLS[+molSel.value].name.replace(/\\s+/g, "_") + ".png";
-          document.body.appendChild(a); a.click(); a.remove();
-        }}
-
+        {controls_js}
         [molSel, modeSel, isoEl, opaEl, document.getElementById("cbAct"), document.getElementById("cbExp"), document.getElementById("cbProt")].forEach(
           el => el && el.addEventListener("change", () => render(false))
         );
         document.querySelectorAll(".lyr").forEach(el => el.addEventListener("change", () => render(false)));
-        document.querySelectorAll("[data-pan]").forEach(b => b.onclick = () => {{
-          const [dx, dy] = b.dataset.pan.split(",").map(Number);
-          viewer.translate(dx, dy, 200);
-        }});
-        document.getElementById("recenter").onclick = () => viewer.zoomTo({{model: -1}});
-        document.getElementById("shot").onclick = snapshot;
         render(true);
         </script>"""
 

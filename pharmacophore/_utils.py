@@ -380,6 +380,29 @@ def json_for_script(obj) -> str:
     return json.dumps(obj).replace("</", r"<\/").replace("<!--", r"<\!--")
 
 
+def create_cairo_drawer(width: int, height: int):
+    """
+    Create an RDKit ``MolDraw2DCairo`` instance or raise a clear ``RuntimeError`` on Cairo-less builds.
+
+    :param width: int
+        Canvas width in pixels.
+    :param height: int
+        Canvas height in pixels.
+
+    :return: rdkit.Chem.Draw.rdMolDraw2D.MolDraw2DCairo
+        Initialized RDKit Cairo 2D drawing surface.
+    """
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    cairo_cls = getattr(rdMolDraw2D, "MolDraw2DCairo", None)
+    if cairo_cls is None:
+        raise RuntimeError(
+            "RDKit was built without Cairo support (rdMolDraw2D.MolDraw2DCairo is unavailable). "
+            "Install a Cairo-enabled RDKit build to render 2D PNG depictions."
+        )
+    return cairo_cls(int(width), int(height))
+
+
 def sanitize_pymol_name(name: Optional[str], fallback: str = "Mol") -> str:
     """
     Sanitize a molecule or feature name for safe use in PyMOL object identifiers and filenames.

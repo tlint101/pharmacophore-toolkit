@@ -9,7 +9,6 @@ from PIL import Image
 from rdkit import Chem, DataStructs
 from rdkit.Chem import Draw, rdDepictor, rdFMCS, rdFingerprintGenerator, MACCSkeys
 from rdkit.Chem.Crippen import MolLogP
-from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Avalon import pyAvalonTools
 import matplotlib.colors as mcolors
 import matplotlib.patches as mpatches
@@ -21,6 +20,7 @@ from pharmacophore._utils import (
     CONCENTRATION_OFFSETS,
     coerce_activity_array,
     color_convert,
+    create_cairo_drawer,
     extract_mol_name,
     import_marimo,
     is_hbond_acceptor_nitrogen,
@@ -30,6 +30,11 @@ from pharmacophore._utils import (
     resolve_pml_output_paths,
     strip_hs_with_index_map,
     to_pscale as _to_pscale,
+)
+from pharmacophore._view3d import (
+    THREEDMOL_SCRIPT_TAG,
+    marimo_snapshot_and_pan_js,
+    marimo_standard_toolbar_html,
 )
 
 
@@ -688,29 +693,15 @@ class SAR:
                 protein = f.read()
 
         width, height = self.window
+        toolbar_html = marimo_standard_toolbar_html(hide_selector=False)
+        controls_js = marimo_snapshot_and_pan_js(
+            r'PREFIX + "_" + DATA[+sel.value].name.replace(/\s+/g, "_") + ".png"',
+            recenter_target="{model: -1}",
+        )
 
         html = f"""
-        <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
-        <div style="font:13px sans-serif;display:flex;gap:8px;align-items:center;margin-bottom:8px">
-          <select id="sel"></select>
-          <select id="scale" title="Export resolution">
-            <option value="1">1x</option><option value="2" selected>2x</option><option value="4">4x</option>
-          </select>
-          <label><input type="checkbox" id="transparent"> transparent</label>
-          <span style="display:inline-flex;gap:2px">
-            <button data-pan="-20,0">&larr;</button><button data-pan="20,0">&rarr;</button>
-            <button data-pan="0,-20">&uarr;</button><button data-pan="0,20">&darr;</button>
-            <button id="recenter" title="Recenter">&#8982;</button>
-          </span>
-          <button id="shot" title="Save PNG" style="display:flex;align-items:center;justify-content:center;
-                  width:28px;height:28px;padding:0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#fff">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-              <polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
-            </svg>
-          </button>
-        </div>
+        {THREEDMOL_SCRIPT_TAG}
+        {toolbar_html}
         <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
         <script>
         const DATA = {json_for_script(data)};
@@ -738,34 +729,8 @@ class SAR:
           viewer.render();
         }}
 
-        function snapshot() {{
-          const scale = +document.getElementById("scale").value;
-          const transparent = document.getElementById("transparent").checked;
-          const w = box.style.width, h = box.style.height;
-          if (transparent) viewer.setBackgroundColor(0xffffff, 0);
-          if (scale !== 1) {{
-            box.style.width = parseInt(w) * scale + "px";
-            box.style.height = parseInt(h) * scale + "px";
-            viewer.resize();
-          }}
-          viewer.render();
-          const uri = viewer.pngURI();
-          if (transparent) viewer.setBackgroundColor("white");
-          if (scale !== 1) {{ box.style.width = w; box.style.height = h; viewer.resize(); }}
-          viewer.render();
-          const a = document.createElement("a");
-          a.href = uri;
-          a.download = PREFIX + "_" + DATA[+sel.value].name.replace(/\\s+/g, "_") + ".png";
-          document.body.appendChild(a); a.click(); a.remove();
-        }}
-
-        document.querySelectorAll("[data-pan]").forEach(b => b.onclick = () => {{
-          const [dx, dy] = b.dataset.pan.split(",").map(Number);
-          viewer.translate(dx, dy, 200);
-        }});
-        document.getElementById("recenter").onclick = () => viewer.zoomTo();
+        {controls_js}
         sel.onchange = e => render(+e.target.value);
-        document.getElementById("shot").onclick = snapshot;
         render(0);
         </script>"""
 
@@ -989,7 +954,7 @@ def _draw_mol_rgba(
     highlight_radius: float = 0.46,
 ) -> np.ndarray:
     """Render an RDKit 2D molecule as an RGBA numpy array with a transparent background."""
-    drawer = rdMolDraw2D.MolDraw2DCairo(size[0], size[1])
+    drawer = create_cairo_drawer(size[0], size[1])
     opts = drawer.drawOptions()
     opts.padding = 0.10
     opts.bondLineWidth = 2.4

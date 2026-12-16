@@ -22,7 +22,6 @@ from PIL import Image
 import py3Dmol
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdDepictor
-from rdkit.Chem.Draw import rdMolDraw2D
 from rdkit.Chem.Draw.MolDrawing import DrawingOptions
 from rdkit.Geometry import Point2D, Point3D
 from tqdm import tqdm
@@ -56,6 +55,7 @@ from pharmacophore.constants import (
 from pharmacophore._utils import (
     coincident_feature_wedges,
     color_convert,
+    create_cairo_drawer,
     extract_mol_name,
     format_pymol_split_spheres_block,
     import_marimo,
@@ -68,6 +68,14 @@ from pharmacophore._utils import (
     rgb_to_hex as _rgb_to_hex,
     sanitize_pymol_name,
     strip_hs_with_index_map,
+)
+from pharmacophore._view3d import (
+    ADD_WEDGE_JS,
+    THREEDMOL_SCRIPT_TAG,
+    build_sphere_wedge_mesh,
+    build_view_feature_specs,
+    marimo_snapshot_and_pan_js,
+    marimo_standard_toolbar_html,
 )
 
 _POS_CHARGED_N_QUERY = Chem.MolFromSmarts("[#7;+;!$([N+]([O-]))]")
@@ -1411,7 +1419,7 @@ class PLI:
         mol_2d = Chem.Mol(self.ligand_no_h)
         rdDepictor.Compute2DCoords(mol_2d)
 
-        drawer = rdMolDraw2D.MolDraw2DCairo(width, height)
+        drawer = create_cairo_drawer(width, height)
         opts = drawer.drawOptions()
         opts.padding = padding
         opts.bondLineWidth = 2.2
@@ -4251,7 +4259,7 @@ def _render_rdkit_cairo(
     sy = px_h / float(h)
     eff_s = 0.5 * (sx + sy)
 
-    drawer = rdMolDraw2D.MolDraw2DCairo(px_w, px_h)
+    drawer = create_cairo_drawer(px_w, px_h)
     opts = drawer.drawOptions()
     opts.padding = float(padding)
     opts.bondLineWidth = float(bond_line_width) * eff_s
@@ -4633,10 +4641,8 @@ def _prepare_view_payload(
 
     pharm_feats: list[dict] = []
     if include_pharmacophore:
-        from pharmacophore.draw import _build_view_feature_specs
-
         feats = pli._records_to_pharmacophore()
-        pharm_feats = _build_view_feature_specs(feats, INTERACTIVE_COLORS)
+        pharm_feats = build_view_feature_specs(feats, INTERACTIVE_COLORS, opacity=0.35)
 
     payload = {
         "lig_molblock": lig_molblock,
@@ -4711,21 +4717,19 @@ def _render_pli_jupyter(payload: dict, window: tuple[int, int]):
         })
 
     if payload["pharm_feats"]:
-        from pharmacophore.draw import _build_sphere_wedge_mesh
-
         for feat in payload["pharm_feats"]:
             if feat["phi0"] is None:
                 viewer.addSphere({
                     "center": {"x": feat["x"], "y": feat["y"], "z": feat["z"]},
                     "radius": feat["radius"],
                     "color": feat["color"],
-                    "opacity": 0.35,
+                    "opacity": feat["opacity"],
                 })
             else:
-                mesh = _build_sphere_wedge_mesh(
+                mesh = build_sphere_wedge_mesh(
                     feat["x"], feat["y"], feat["z"], feat["radius"], feat["phi0"], feat["phi1"]
                 )
-                viewer.addCustom({**mesh, "color": feat["color"], "opacity": 0.35})
+                viewer.addCustom({**mesh, "color": feat["color"], "opacity": feat["opacity"]})
 
     viewer.zoomTo({"model": 1})
     return viewer.show()
@@ -4743,29 +4747,14 @@ def _render_pli_marimo(
     mo = import_marimo()
 
     width, height = window
-    sel_style = ' style="display:none"' if len(lig_payloads) <= 1 else ""
+    toolbar_html = marimo_standard_toolbar_html(hide_selector=len(lig_payloads) <= 1)
+    controls_js = marimo_snapshot_and_pan_js(
+        'LIGANDS.length > 1 ? PREFIX + "_mol_" + (+sel.value + 1) + "_interactions.png" : PREFIX + "_interactions.png"',
+        recenter_target="{model: 1}",
+    )
     html = f"""
-    <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
-    <div style="font:13px sans-serif;display:flex;gap:8px;align-items:center;margin-bottom:8px">
-      <select id="sel"{sel_style}></select>
-      <select id="scale" title="Export resolution">
-        <option value="1">1x</option><option value="2" selected>2x</option><option value="4">4x</option>
-      </select>
-      <label><input type="checkbox" id="transparent"> transparent</label>
-      <span style="display:inline-flex;gap:2px">
-        <button data-pan="-20,0">&larr;</button><button data-pan="20,0">&rarr;</button>
-        <button data-pan="0,-20">&uarr;</button><button data-pan="0,20">&darr;</button>
-        <button id="recenter" title="Recenter">&#8982;</button>
-      </span>
-      <button id="shot" title="Save PNG" style="display:flex;align-items:center;justify-content:center;
-              width:28px;height:28px;padding:0;cursor:pointer;border:1px solid #ccc;border-radius:4px;background:#fff">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-          <polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
-        </svg>
-      </button>
-    </div>
+    {THREEDMOL_SCRIPT_TAG}
+    {toolbar_html}
     <div id="viewer" style="width:{width}px;height:{height}px;position:relative"></div>
     <script>
     const PDB_DATA = {json_for_script(pdb_data)};
@@ -4778,28 +4767,7 @@ def _render_pli_marimo(
     LIGANDS.forEach((d, i) => sel.add(new Option(d.name || ("Molecule " + (i + 1)), i)));
     const viewer = $3Dmol.createViewer(box, {{backgroundColor: "white"}});
 
-    function addWedge(viewer, f) {{
-      const nLat = 14, nLon = 12, stride = nLon + 1;
-      const verts = [], norms = [], faces = [];
-      for (let i = 0; i <= nLat; i++) {{
-        const th = Math.PI * i / nLat, st = Math.sin(th), ct = Math.cos(th);
-        for (let j = 0; j <= nLon; j++) {{
-          const ph = f.phi0 + (f.phi1 - f.phi0) * j / nLon;
-          const nx = st * Math.sin(ph), ny = ct, nz = st * Math.cos(ph);
-          verts.push(new $3Dmol.Vector3(f.x + f.radius * nx, f.y + f.radius * ny, f.z + f.radius * nz));
-          norms.push(new $3Dmol.Vector3(nx, ny, nz));
-        }}
-      }}
-      for (let i = 0; i < nLat; i++) {{
-        for (let j = 0; j < nLon; j++) {{
-          const v00 = i * stride + j, v10 = (i + 1) * stride + j;
-          const v11 = (i + 1) * stride + (j + 1), v01 = i * stride + (j + 1);
-          if (i > 0) faces.push(v00, v11, v01);
-          if (i < nLat - 1) faces.push(v00, v10, v11);
-        }}
-      }}
-      viewer.addCustom({{vertexArr: verts, normalArr: norms, faceArr: faces, color: f.color, opacity: 0.35}});
-    }}
+    {ADD_WEDGE_JS}
 
     function render(i) {{
       const d = LIGANDS[i];
@@ -4844,43 +4812,16 @@ def _render_pli_marimo(
       }});
       d.pharm_feats.forEach(f => {{
         if (f.phi0 !== null) addWedge(viewer, f);
-        else viewer.addSphere({{center: {{x: f.x, y: f.y, z: f.z}}, radius: f.radius, color: f.color, opacity: 0.35}});
+        else viewer.addSphere({{center: {{x: f.x, y: f.y, z: f.z}}, radius: f.radius, color: f.color, opacity: f.opacity}});
       }});
 
       viewer.zoomTo({{model: 1}});
       viewer.render();
     }}
 
+    {controls_js}
     sel.onchange = () => render(+sel.value);
     render(0);
-
-    document.querySelectorAll("[data-pan]").forEach(b => b.onclick = () => {{
-      const [dx, dy] = b.dataset.pan.split(",").map(Number);
-      viewer.translate(dx, dy, 200);
-    }});
-    document.getElementById("recenter").onclick = () => viewer.zoomTo({{model: 1}});
-    document.getElementById("shot").onclick = () => {{
-      const scale = +document.getElementById("scale").value;
-      const transparent = document.getElementById("transparent").checked;
-      const w = box.style.width, h = box.style.height;
-      if (transparent) viewer.setBackgroundColor(0xffffff, 0);
-      if (scale !== 1) {{
-        box.style.width = parseInt(w) * scale + "px";
-        box.style.height = parseInt(h) * scale + "px";
-        viewer.resize();
-      }}
-      viewer.render();
-      const uri = viewer.pngURI();
-      if (transparent) viewer.setBackgroundColor("white");
-      if (scale !== 1) {{ box.style.width = w; box.style.height = h; viewer.resize(); }}
-      viewer.render();
-      const a = document.createElement("a");
-      a.href = uri;
-      a.download = LIGANDS.length > 1
-        ? PREFIX + "_mol_" + (+sel.value + 1) + "_interactions.png"
-        : PREFIX + "_interactions.png";
-      document.body.appendChild(a); a.click(); a.remove();
-    }};
     </script>"""
     return mo.iframe(html, height=f"{height + 65}px")
 
