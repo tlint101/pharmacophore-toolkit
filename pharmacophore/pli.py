@@ -22,7 +22,6 @@ from PIL import Image
 import py3Dmol
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdDepictor
-from rdkit.Chem.Draw.MolDrawing import DrawingOptions
 from rdkit.Geometry import Point2D, Point3D
 from tqdm import tqdm
 
@@ -901,17 +900,7 @@ class PLI:
         if group_by not in ("residue", "interaction"):
             raise ValueError(f"Invalid group_by={group_by!r}. Expected 'residue' or 'interaction'.")
 
-        if figsize is not None:
-            if (
-                not isinstance(figsize, (tuple, list))
-                or len(figsize) != 2
-                or float(figsize[0]) <= 0
-                or float(figsize[1]) <= 0
-            ):
-                raise ValueError(f"figsize must be a (width, height) tuple of positive numbers, got {figsize!r}.")
-            plot_figsize = (float(figsize[0]), float(figsize[1]))
-        else:
-            plot_figsize = None
+        dpi_val, plot_figsize = _validate_dpi_and_figsize(dpi, figsize, default_figsize=None)
 
         if data is None:
             data = self.to_df(**to_df_kwargs)
@@ -939,12 +928,12 @@ class PLI:
         )
 
         if n_mols == 0 or n_rows == 0 or not np.any(counts > 0):
-            fig, ax = plt.subplots(figsize=plot_figsize or (5.0, 2.5), dpi=150)
+            fig, ax = plt.subplots(figsize=plot_figsize or (5.0, 2.5), dpi=dpi_val)
             fig.patch.set_facecolor("white")
             ax.set_facecolor("white")
             ax.text(0.5, 0.5, "No interactions detected", ha="center", va="center", fontsize=11, color="#475569")
             ax.axis("off")
-            return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi, show=show)
+            return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi_val, show=show)
 
         present_set = {parsed[r][1] for r in range(n_rows) if np.any(counts[r] > 0)}
         present_interactions = [it for it in PROLIG_INTERACTION_ORDER if it in present_set]
@@ -970,7 +959,7 @@ class PLI:
             legend_pad = 1.8 if legend else 0.4
             plot_figsize = (base_w + legend_pad, height)
 
-        fig, ax = plt.subplots(figsize=plot_figsize, dpi=150)
+        fig, ax = plt.subplots(figsize=plot_figsize, dpi=dpi_val)
         fig.patch.set_facecolor("white")
         ax.set_facecolor("white")
 
@@ -1061,7 +1050,7 @@ class PLI:
             )
 
         fig.tight_layout()
-        return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi, show=show)
+        return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi_val, show=show)
 
     def _records_to_pharmacophore(self) -> list:
         """Convert currently cached ``self._interaction_records`` into a pharmacophore feature list."""
@@ -1438,7 +1427,7 @@ class PLI:
         opts.padding = padding
         opts.bondLineWidth = 2.2
         if black_and_white:
-            opts.updateAtomPalette({k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()})
+            opts.useBWAtomPalette()
 
         drawer.DrawMolecule(mol_2d)
         drawer.FinishDrawing()
@@ -1532,7 +1521,9 @@ class PLI:
         :param color: Optional[dict]
             Optional dictionary overriding default palette entries by interaction type (e.g.,
             ``{'HBond': '#1D4ED8'}``) or, when ``style='circles'``, residue property category (``'Hydrophobic'``,
-            ``'Polar'``, ``'Charged_Pos'``, ``'Charged_Neg'``, ``'Glycine'``, ``'Water'``, ``'Metal'``).
+            ``'Polar'``, ``'Charged_Pos'``, ``'Charged_Neg'``, ``'Glycine'``, ``'Water'``, ``'Metal'``). To override
+            hydrophobic or metal circles and interactions independently in ``style='circles'``, use
+            ``'Hydrophobic_Residue'``, ``'Hydrophobic_Contact'``, ``'Metal_Residue'``, or ``'Metal_Coordination'``.
         :param dpi: int
             Output resolution in dots per inch applied to interactive/returned Matplotlib figures and saved
             raster outputs. Embedded RDKit 2D chemistry is dynamically supersampled to match this DPI.
@@ -1561,34 +1552,7 @@ class PLI:
         style_norm = style.strip().lower()
 
         _resolve_show_chain(show_chain, ())
-
-        if (
-            isinstance(dpi, bool)
-            or not isinstance(dpi, (int, float))
-            or not math.isfinite(float(dpi))
-            or float(dpi) <= 0
-        ):
-            raise ValueError(f"dpi must be a positive finite number, got {dpi!r}.")
-        dpi_val = int(dpi) if float(dpi).is_integer() else float(dpi)
-
-        if figsize is not None:
-            if (
-                not isinstance(figsize, (tuple, list))
-                or len(figsize) != 2
-                or any(
-                    isinstance(dim, bool)
-                    or not isinstance(dim, (int, float))
-                    or not math.isfinite(float(dim))
-                    or float(dim) <= 0
-                    for dim in figsize
-                )
-            ):
-                raise ValueError(
-                    f"figsize must be a (width, height) tuple of positive finite numbers, got {figsize!r}."
-                )
-            plot_figsize = (float(figsize[0]), float(figsize[1]))
-        else:
-            plot_figsize = DEFAULT_PLI_FIGSIZE
+        dpi_val, plot_figsize = _validate_dpi_and_figsize(dpi, figsize, default_figsize=DEFAULT_PLI_FIGSIZE)
 
         prev_idx = self._active_idx
         try:
@@ -1973,29 +1937,41 @@ class PLI:
                     )
                 )
 
-            for _ in range(3):
-                cur_x0, cur_x1, cur_y0, cur_y1 = _pad_bounds_to_aspect(
-                    x_min, x_max, y_min, y_max, target_aspect
-                )
-                px_per_in = max((cur_x1 - cur_x0) / max(ax_w_in, 1e-3), (cur_y1 - cur_y0) / max(ax_h_in, 1e-3))
-                leg_w_px = leg_w_in * px_per_in
-                leg_h_px = leg_h_in * px_per_in
+            init_x0, init_x1, init_y0, init_y1 = _pad_bounds_to_aspect(
+                x_min, x_max, y_min, y_max, target_aspect
+            )
+            init_span_w = max(init_x1 - init_x0, 1e-6)
+            init_span_h = max(init_y1 - init_y0, 1e-6)
+            max_x_cap = init_x1 + 0.65 * init_span_w
+            min_y_cap = init_y0 - 0.65 * init_span_h
 
-                intruding = [
-                    box
-                    for box in obs_boxes
-                    if box[1] > (cur_x1 - leg_w_px) and box[2] < (cur_y0 + leg_h_px)
-                ]
-                if not intruding:
-                    break
-                top_band_max_x = max(box[1] for box in obs_boxes if box[2] < (cur_y0 + leg_h_px))
-                right_band_min_y = min(box[2] for box in obs_boxes if box[1] > (cur_x1 - leg_w_px))
-                dx_needed = max(0.0, top_band_max_x + leg_w_px + 0.28 * bond_px - cur_x1)
-                dy_needed = max(0.0, cur_y0 - (right_band_min_y - leg_h_px - 0.28 * bond_px))
-                if dx_needed <= 1.35 * dy_needed:
-                    x_max = max(x_max, cur_x1 + dx_needed)
-                else:
-                    y_min = min(y_min, cur_y0 - dy_needed)
+            if leg_w_in < 0.55 * ax_w_in and leg_h_in < 0.55 * ax_h_in:
+                for _ in range(3):
+                    cur_x0, cur_x1, cur_y0, cur_y1 = _pad_bounds_to_aspect(
+                        x_min, x_max, y_min, y_max, target_aspect
+                    )
+                    px_per_in = max(
+                        (cur_x1 - cur_x0) / max(ax_w_in, 1e-3),
+                        (cur_y1 - cur_y0) / max(ax_h_in, 1e-3),
+                    )
+                    leg_w_px = leg_w_in * px_per_in
+                    leg_h_px = leg_h_in * px_per_in
+
+                    intruding = [
+                        box
+                        for box in obs_boxes
+                        if box[1] > (cur_x1 - leg_w_px) and box[2] < (cur_y0 + leg_h_px)
+                    ]
+                    if not intruding:
+                        break
+                    top_band_max_x = max(box[1] for box in obs_boxes if box[2] < (cur_y0 + leg_h_px))
+                    right_band_min_y = min(box[2] for box in obs_boxes if box[1] > (cur_x1 - leg_w_px))
+                    dx_needed = max(0.0, top_band_max_x + leg_w_px + 0.28 * bond_px - cur_x1)
+                    dy_needed = max(0.0, cur_y0 - (right_band_min_y - leg_h_px - 0.28 * bond_px))
+                    if dx_needed <= 1.35 * dy_needed:
+                        x_max = min(max_x_cap, max(x_max, cur_x1 + dx_needed))
+                    else:
+                        y_min = max(min_y_cap, min(y_min, cur_y0 - dy_needed))
 
         x_min, x_max, y_min, y_max = _pad_bounds_to_aspect(
             x_min, x_max, y_min, y_max, target_aspect
@@ -4239,7 +4215,7 @@ def _render_rdkit_cairo(
     if transparent_bg:
         opts.setBackgroundColour((1.0, 1.0, 1.0, 0.0))
     if black_and_white:
-        opts.updateAtomPalette({k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()})
+        opts.useBWAtomPalette()
     elif atom_palette is not None:
         opts.updateAtomPalette(atom_palette)
 
@@ -4266,6 +4242,42 @@ def _compute_circle_label_fontsize(label: str, diam_pt: float) -> float:
     return float(np.clip(min(f_width, f_height), 5.0, 14.0))
 
 
+def _validate_dpi_and_figsize(
+    dpi: Union[int, float],
+    figsize: Optional[tuple[float, float]],
+    default_figsize: Optional[tuple[float, float]] = None,
+) -> tuple[Union[int, float], Optional[tuple[float, float]]]:
+    """Validate Matplotlib ``dpi`` and optional ``figsize`` parameters."""
+    if (
+        isinstance(dpi, bool)
+        or not isinstance(dpi, (int, float))
+        or not math.isfinite(float(dpi))
+        or float(dpi) <= 0
+    ):
+        raise ValueError(f"dpi must be a positive finite number, got {dpi!r}.")
+    dpi_val: Union[int, float] = int(dpi) if float(dpi).is_integer() else float(dpi)
+
+    if figsize is not None:
+        if (
+            not isinstance(figsize, (tuple, list))
+            or len(figsize) != 2
+            or any(
+                isinstance(dim, bool)
+                or not isinstance(dim, (int, float))
+                or not math.isfinite(float(dim))
+                or float(dim) <= 0
+                for dim in figsize
+            )
+        ):
+            raise ValueError(
+                f"figsize must be a (width, height) tuple of positive finite numbers, got {figsize!r}."
+            )
+        plot_figsize: Optional[tuple[float, float]] = (float(figsize[0]), float(figsize[1]))
+    else:
+        plot_figsize = default_figsize
+    return dpi_val, plot_figsize
+
+
 def _finalize_matplotlib_figure(
     fig,
     savefig: Optional[str],
@@ -4289,6 +4301,7 @@ def _finalize_matplotlib_figure(
 
     if show:
         plt.show()
+        plt.close(fig)
         return None
     return fig
 
@@ -4519,31 +4532,52 @@ def _prepare_view_payload(
 
     prot_conf = pli.protein.GetConformer()
     res_lookup = {
-        (res["chain"], int(res["residue_number"]), res.get("insertion_code", "")): res
+        (res["chain"], int(res["residue_number"]), res.get("insertion_code", ""), res["residue_name"]): res
         for res in pli.pocket_residues
     }
 
     multi_chain = _resolve_show_chain("auto", (rec.get("chain", "") for rec in pli._interaction_records))
 
-    seen_res: dict[tuple[str, int, str], dict] = {}
+    seen_res: dict[tuple[str, int, str, str], dict] = {}
     for rec in pli._interaction_records:
-        rk = (rec["chain"], int(rec["residue_number"]), rec.get("insertion_code", ""))
+        rk = (rec["chain"], int(rec["residue_number"]), rec.get("insertion_code", ""), rec["residue_name"])
         if rk not in seen_res:
             seen_res[rk] = rec
 
     pocket_sels: list[dict] = []
+    metal_sels: list[dict] = []
+    water_sels: list[dict] = []
     residue_labels: list[dict] = []
-    for (ch, rnum, ins_code) in sorted(seen_res.keys(), key=lambda x: (x[0], x[1], x[2])):
-        rec = seen_res[(ch, rnum, ins_code)]
+    for (ch, rnum, ins_code, rname) in sorted(seen_res.keys(), key=lambda x: (x[0], x[1], x[2], x[3])):
+        rec = seen_res[(ch, rnum, ins_code, rname)]
+        res_entry = res_lookup.get((ch, rnum, ins_code, rname))
+        is_metal = (
+            bool(res_entry["is_metal"])
+            if res_entry is not None
+            else (rname.strip().upper() in METAL_RESIDUES)
+        )
+        is_water = (
+            bool(res_entry["is_water"])
+            if res_entry is not None
+            else (rname.strip().upper() in WATER_RESIDUES)
+        )
+
         sel: dict[str, Union[str, int]] = {"model": 0, "resi": rnum}
         if ch:
             sel["chain"] = ch
         if ins_code:
             sel["icode"] = ins_code
-        pocket_sels.append(sel)
+        if is_metal or is_water:
+            pdb_rname = res_entry["pdb_residue_name"] if res_entry is not None else rname
+            sel["resn"] = pdb_rname
+            if is_metal:
+                metal_sels.append(sel)
+            else:
+                water_sels.append(sel)
+        else:
+            pocket_sels.append(sel)
 
         if show_labels:
-            res_entry = res_lookup.get((ch, rnum, ins_code))
             anchor = None
             if res_entry is not None:
                 for p_idx in res_entry["heavy_atom_indices"]:
@@ -4616,6 +4650,8 @@ def _prepare_view_payload(
         "protein_repr": protein_repr,
         "pocket_repr": pocket_repr,
         "pocket_sels": pocket_sels,
+        "metal_sels": metal_sels,
+        "water_sels": water_sels,
         "residue_labels": residue_labels,
         "cylinders": cylinders,
         "ring_spheres": ring_spheres,
@@ -4648,6 +4684,10 @@ def _render_pli_jupyter(payload: dict, window: tuple[int, int]):
     )
     for sel in payload["pocket_sels"]:
         viewer.addStyle(sel, pocket_style)
+    for sel in payload.get("metal_sels", ()):
+        viewer.addStyle(sel, {"sphere": {"colorscheme": "Jmol", "radius": 0.45}})
+    for sel in payload.get("water_sels", ()):
+        viewer.addStyle(sel, {"sphere": {"colorscheme": "Jmol", "radius": 0.30}})
 
     viewer.addModel(payload["lig_molblock"], "mol")
     viewer.setStyle({"model": 1}, {"stick": {"colorscheme": "cyanCarbon", "radius": 0.20}})
@@ -4755,6 +4795,8 @@ def _render_pli_marimo(
         ? {{stick: {{colorscheme: "grayCarbon", radius: 0.16}}}}
         : {{line: {{colorscheme: "grayCarbon", linewidth: 2.0}}}};
       d.pocket_sels.forEach(s => viewer.addStyle(s, pocketStyle));
+      (d.metal_sels || []).forEach(s => viewer.addStyle(s, {{sphere: {{colorscheme: "Jmol", radius: 0.45}}}}));
+      (d.water_sels || []).forEach(s => viewer.addStyle(s, {{sphere: {{colorscheme: "Jmol", radius: 0.30}}}}));
 
       viewer.addModel(d.lig_molblock, "mol");
       viewer.setStyle({{model: 1}}, {{stick: {{colorscheme: "cyanCarbon", radius: 0.20}}}});
@@ -4857,7 +4899,12 @@ def _prepare_barcode_rows(
     group_by: str,
 ) -> tuple[list[tuple[str, str, str]], list[float], list[str], list[float]]:
     """Parse, sort, and compute Y-axis tick centers and divider lines for PLI.plot_barcode()."""
-    raw_cols = [c for c in df.columns if c not in ("name", "mol_name", "smiles")]
+    raw_cols = [
+        c
+        for c in df.columns
+        if c not in ("name", "mol_name", "smiles")
+        and (pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]))
+    ]
     parsed: list[tuple[str, str, str]] = []
     for col in raw_cols:
         col_str = str(col)
@@ -6043,7 +6090,32 @@ def _build_hydrophobic_splines_and_labels(
                 if conn_segs:
                     keep_fb &= _point_to_segments_min_dist(fb_poly, conn_segs) >= 0.35 * bond_px
                 fb_runs = _extract_kept_runs(fb_poly, keep_fb)
-                kept_arcs = [max(fb_runs, key=len)] if fb_runs else []
+                if fb_runs:
+                    kept_arcs = [max(fb_runs, key=len)]
+                else:
+                    # Crowded fallback: keep the least-colliding arc around h_pts so the patch/label never drops
+                    best_fb = fb_poly
+                    best_clr = -1e18
+                    for k_ang in range(12):
+                        cand_ang = ang0 + k_ang * (2.0 * math.pi / 12.0)
+                        cand_dir = np.array([math.cos(cand_ang), math.sin(cand_ang)], dtype=float)
+                        cand_exp = h_pts[int(np.argmax((h_pts - lig_center) @ cand_dir))]
+                        cand_angs = np.linspace(cand_ang - 0.45, cand_ang + 0.45, 14)
+                        cand_poly = np.column_stack(
+                            [cand_exp[0] + arc_r * np.cos(cand_angs), cand_exp[1] + arc_r * np.sin(cand_angs)]
+                        )
+                        d_c = (
+                            np.linalg.norm(cand_poly[:, None, :] - circle_centers[None, :, :], axis=2)
+                            - circle_radii[None, :]
+                        )
+                        clr = float(d_c.min())
+                        if conn_segs:
+                            clr = min(clr, float(_point_to_segments_min_dist(cand_poly, conn_segs).min()))
+                        ang_bias = 0.05 * bond_px * math.cos(cand_ang - ang0)
+                        if clr + ang_bias > best_clr:
+                            best_clr = clr + ang_bias
+                            best_fb = cand_poly
+                    kept_arcs = [best_fb]
             else:
                 kept_arcs = [fb_poly]
 
@@ -6277,12 +6349,25 @@ def _draw_pli_legend(ax, present_types: set[str], palette: dict) -> None:
         )
 
 
+_CIRCLE_EXPLICIT_RES_KEYS: dict[str, str] = {
+    "Hydrophobic_Residue": "Hydrophobic",
+    "Metal_Residue": "Metal",
+}
+_CIRCLE_EXPLICIT_CONN_KEYS: dict[str, str] = {
+    "Hydrophobic_Contact": "Hydrophobic",
+    "Metal_Coordination": "Metal",
+}
+
+
 def _resolve_circle_palettes(
     color: Optional[dict],
 ) -> tuple[dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]], dict[str, tuple[float, float, float]]]:
     """
     Resolve residue circle (fill, border) RGB pairs and interaction connector RGB tuples for
     PLI.draw(style='circles'), supporting overrides for both residue-property and interaction keys.
+    Bare ``'Hydrophobic'`` / ``'Metal'`` keys update both residue circles and interactions for
+    backward compatibility, while explicit ``'Hydrophobic_Residue'`` / ``'Hydrophobic_Contact'``
+    and ``'Metal_Residue'`` / ``'Metal_Coordination'`` keys override each independently.
     """
     res_palette: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {
         k: (tuple(float(c) for c in v[0]), tuple(float(c) for c in v[1]))
@@ -6297,29 +6382,37 @@ def _resolve_circle_palettes(
     if not isinstance(color, dict):
         raise ValueError("color must be a dictionary mapping interaction or residue property types to colors.")
 
+    def _to_res_pair(val) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        if (
+            isinstance(val, (tuple, list))
+            and len(val) == 2
+            and not all(isinstance(x, (int, float)) for x in val)
+        ):
+            return color_convert(val[0]), color_convert(val[1])
+        base_rgb = color_convert(val)
+        lum = 0.299 * base_rgb[0] + 0.587 * base_rgb[1] + 0.114 * base_rgb[2]
+        if lum > 0.78:
+            return base_rgb, tuple(max(0.0, 0.48 * c) for c in base_rgb)
+        return tuple(min(1.0, 0.76 + 0.24 * c) for c in base_rgb), base_rgb
+
+    # First pass: bare residue-property and interaction keys (backward-compatible Hydrophobic/Metal sync)
     for key, val in color.items():
+        if key in _CIRCLE_EXPLICIT_RES_KEYS or key in _CIRCLE_EXPLICIT_CONN_KEYS:
+            continue
         if key in res_palette:
-            if (
-                isinstance(val, (tuple, list))
-                and len(val) == 2
-                and not all(isinstance(x, (int, float)) for x in val)
-            ):
-                fill_rgb = color_convert(val[0])
-                border_rgb = color_convert(val[1])
-            else:
-                base_rgb = color_convert(val)
-                lum = 0.299 * base_rgb[0] + 0.587 * base_rgb[1] + 0.114 * base_rgb[2]
-                if lum > 0.78:
-                    fill_rgb = base_rgb
-                    border_rgb = tuple(max(0.0, 0.48 * c) for c in base_rgb)
-                else:
-                    fill_rgb = tuple(min(1.0, 0.76 + 0.24 * c) for c in base_rgb)
-                    border_rgb = base_rgb
+            fill_rgb, border_rgb = _to_res_pair(val)
             res_palette[key] = (fill_rgb, border_rgb)
             if key in conn_palette:
                 conn_palette[key] = border_rgb
         else:
             conn_palette[key] = color_convert(val)
+
+    # Second pass: explicit disambiguated overrides always take precedence over bare keys
+    for key, val in color.items():
+        if key in _CIRCLE_EXPLICIT_RES_KEYS:
+            res_palette[_CIRCLE_EXPLICIT_RES_KEYS[key]] = _to_res_pair(val)
+        elif key in _CIRCLE_EXPLICIT_CONN_KEYS:
+            conn_palette[_CIRCLE_EXPLICIT_CONN_KEYS[key]] = color_convert(val)
 
     return res_palette, conn_palette
 
