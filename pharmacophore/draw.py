@@ -34,7 +34,6 @@ from pharmacophore.pharmacophore import Pharmacophore
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdFingerprintGenerator
 from rdkit.Chem.Draw import rdMolDraw2D, SimilarityMaps
-from rdkit.Chem.Draw.MolDrawing import DrawingOptions
 
 
 class Draw:
@@ -48,6 +47,7 @@ class Draw:
         features: Optional[Union[str, dict]] = None,
         color: Optional[dict] = None,
         savepath: Optional[str] = None,
+        show: bool = True,
     ):
         """
         Draw a 2D pharmacophore image.
@@ -63,8 +63,13 @@ class Draw:
             dictionary.
         :param savepath: Optional[str]
             Set the savepath to save the image.
+        :param show: bool
+            If ``True`` (default), display the figure with ``plt.show()``, close it to avoid figure
+            leaks, and return ``None``. If ``False``, return the open Matplotlib ``Figure`` without
+            displaying it.
 
-        :return: None
+        :return: Optional[matplotlib.figure.Figure]
+            Returns the Matplotlib ``Figure`` when ``show=False``, otherwise ``None``.
         """
         # set instance variables
         if mol is None:
@@ -104,21 +109,20 @@ class Draw:
         atom_highlights = defaultdict(list)
         highlight_rads = {}
 
-        # map calculated features to atom highlights using resolved palette
+        # map calculated features to atom highlights using resolved palette (deduplicating RGB per atom)
         for feature in calc_features:
             if feature[0] in color_palette:
                 feat_color = color_palette[feature[0]]
                 for atom_id in feature[1]:
-                    atom_highlights[atom_id].append(feat_color)
+                    if feat_color not in atom_highlights[atom_id]:
+                        atom_highlights[atom_id].append(feat_color)
                     highlight_rads[atom_id] = highlight_radius
 
         drawer = create_cairo_drawer(800, 800)
 
         # set drawing options
         # Use black for all elements
-        drawer.drawOptions().updateAtomPalette(
-            {k: (0, 0, 0) for k in DrawingOptions.elemDict.keys()}
-        )
+        drawer.drawOptions().useBWAtomPalette()
         drawer.SetLineWidth(2)
         drawer.SetFontSize(6.0)
         drawer.drawOptions().continuousHighlight = False
@@ -214,8 +218,12 @@ class Draw:
         # Set aspect ratio to equal
         ax.set_aspect("equal", adjustable="box")
         if savepath:
-            plt.savefig(f"{savepath}", dpi=300)
-        plt.show()
+            fig.savefig(f"{savepath}", dpi=300)
+        if show:
+            plt.show()
+            plt.close(fig)
+            return None
+        return fig
 
     # support function to draw molecule with atom index
     def atom_number(self, mol: Optional[Chem.Mol] = None, label: str = "atomNote", size: tuple = (300, 300)):
@@ -257,8 +265,9 @@ class Draw:
         """
         Generate similarity map between query molecule and reference molecule. Only Morgan fingerprints are used.
         Image must be in png format.
-        :param refmol: Chem.Mol
-            Reference molecule. Must be in ROMol format.
+
+        :param refmol: Optional[Chem.Mol]
+            Reference molecule in ROMol format. Falls back to ``self.mol`` when ``None``.
         :param querymol: Chem.Mol
             Query molecule. Must be in ROMol format.
         :param radius: int
@@ -266,16 +275,22 @@ class Draw:
         :param nbits: int
             Set the number of bits for the generated fingerprint. Default to 2048.
         :param fpType: str
-            Set the fingerprint type. Default to 'bv'. Can only use 'bv' or 'count'
+            Set the fingerprint type. Default to 'bv'. Can only use 'bv' or 'count'.
         :param cmap: Optional[Union[str, list]]
-            Set the colormap of figure. Uses matplotlib color scheme: https://matplotlib.org/stable/users/explain/colors/colormaps.html
-        :param savepath: str
+            Set the colormap of figure. Uses matplotlib color scheme:
+            https://matplotlib.org/stable/users/explain/colors/colormaps.html
+        :param savepath: Optional[str]
             Set image savepath.
-        :return:
+        :return: PIL.Image.Image
+            Rendered 2D similarity map image.
         """
         # set instance variable
         if refmol is None:
             refmol = self.mol
+        if refmol is None:
+            raise ValueError("refmol cannot be None.")
+        if querymol is None:
+            raise ValueError("querymol cannot be None.")
 
         # check fpType
         if fpType not in ['bv', 'count']:
@@ -614,6 +629,7 @@ def _median_bond_length(mol: Chem.Mol):
     """
     Support function for the draw_pharm(). This measures the median bond length of a 2D depiction and scales the bonds
     for consistency. This allows for draw_pharm() to be used in a loop without issues to highlight radius sizes.
+
     :param mol: Chem.Mol
         A molecule in ROMol format, with 2D coordinates already computed.
     :return: float

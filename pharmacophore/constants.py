@@ -188,10 +188,10 @@ PROTEIN_NEG_ATOMS = {
 #: Default maximum H...Acceptor distance in Ångströms for 3D H-bond detection.
 DEFAULT_HBOND_H_DIST = 2.8
 
-#: Default minimum Donor–H...Acceptor angle in degrees for 3D H-bond detection.
+#: Default minimum H...Acceptor–Base (or Donor...Acceptor–Base) angle in degrees for 3D H-bond detection.
 DEFAULT_HBOND_ACCEPTOR_ANGLE = 90.0
 
-#: Default minimum heavy-atom Donor...Acceptor–Base angle in degrees for 3D H-bond detection.
+#: Default minimum Antecedent–Donor...Acceptor angle in degrees for unprotonated heavy-atom 3D H-bond fallback detection.
 DEFAULT_HBOND_HEAVY_ANGLE = 90.0
 
 #: Canonical default geometric cutoff parameters (Å and degrees) shared across all ``PLI`` detection engines.

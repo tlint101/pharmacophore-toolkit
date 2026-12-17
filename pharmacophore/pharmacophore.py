@@ -1,3 +1,4 @@
+import math
 import os
 import collections
 import pandas as pd
@@ -28,10 +29,32 @@ def _is_single_feature_entry(item) -> bool:
     return isinstance(item, (list, tuple)) and len(item) == 5 and isinstance(item[0], str)
 
 
+def _validate_pml_render_params(sphere_size: float, transparency: float) -> tuple[float, float]:
+    """Validate numeric PyMOL ``sphere_size`` (> 0) and ``transparency`` (in [0, 1])."""
+    if (
+        isinstance(sphere_size, bool)
+        or not isinstance(sphere_size, (int, float, np.number))
+        or not math.isfinite(float(sphere_size))
+        or float(sphere_size) <= 0.0
+    ):
+        raise ValueError(f"sphere_size must be a positive finite number, got {sphere_size!r}.")
+    if (
+        isinstance(transparency, bool)
+        or not isinstance(transparency, (int, float, np.number))
+        or not math.isfinite(float(transparency))
+        or not (0.0 <= float(transparency) <= 1.0)
+    ):
+        raise ValueError(
+            f"transparency must be a finite number in [0.0, 1.0], got {transparency!r}."
+        )
+    return float(sphere_size), float(transparency)
+
+
 class Pharmacophore:
     def __init__(self, features: Union[str, dict] = 'default'):
         """
         Initialize the Pharmacophore class.
+
         :param features: Union[str, dict]
             Set features to use. Will default to 'default'. Can also accept RDKit features or a dictionary of features.
         """
@@ -41,25 +64,26 @@ class Pharmacophore:
         self.mol_names: Optional[list[str]] = None
         self._features_is_batch: bool = False
 
-    def read_sdf(self, sdf_file: Optional[str] = None, verbose: bool = False):
+    def read_sdf(self, sdf_file: Optional[Union[str, os.PathLike]] = None, verbose: bool = False):
         """
-        Read sdf files.
-        :param sdf_file: Optional[str]
-            File path to .sdf file.
-        :param verbose: Bool
-            Output description when reading .sdf file.
+        Read molecules from an SDF file, skipping unreadable records.
+
+        :param sdf_file: Optional[Union[str, os.PathLike]]
+            File path to ``.sdf`` file.
+        :param verbose: bool
+            Output a progress bar when reading the ``.sdf`` file.
         :return: list
-            A list of molecules in Chem.Mol format.
+            A list of valid molecules in ``Chem.Mol`` format.
         """
-        supplier = Chem.SDMolSupplier(sdf_file)
-        # extract ROMols into a list
-        mol_list = []
-        if verbose:
-            for mol in tqdm(supplier, desc="Reading Molecules"):
-                mol_list.append(mol)
-        else:
-            for mol in supplier:
-                mol_list.append(mol)
+        if sdf_file is None:
+            raise ValueError("sdf_file cannot be None.")
+        sdf_path = os.fspath(sdf_file) if isinstance(sdf_file, os.PathLike) else sdf_file
+        if not isinstance(sdf_path, str) or not sdf_path.strip():
+            raise ValueError(f"sdf_file must be a non-empty file path, got {sdf_file!r}.")
+
+        supplier = Chem.SDMolSupplier(sdf_path)
+        iterator = tqdm(supplier, desc="Reading Molecules") if verbose else supplier
+        mol_list = [mol for mol in iterator if mol is not None]
 
         self.sdf = mol_list
 
@@ -187,6 +211,7 @@ class Pharmacophore:
     ):
         """
         Generate pharmacophore features and 3D positions from one or more molecules.
+
         :param mol: Optional[Union[Chem.Mol, list[Chem.Mol], tuple[Chem.Mol, ...]]]
             A single molecule or a sequence of molecules in RDKit ``Chem.Mol`` format.
         :param features: Optional[Union[str, dict]]
@@ -226,34 +251,40 @@ class Pharmacophore:
     def add_feats(self, mol: Optional[Chem.Mol] = None, substruct: Optional[str] = None, type: Optional[str] = None):
         """
         Optional method to add specific features if not present using default or RDKit rules.
+
         :param mol: Optional[Chem.Mol]
             Main molecule in ROMol format.
         :param substruct: Optional[str]
-            A SMARTS string for specific substructure to match
+            A SMARTS string for specific substructure to match.
         :param type: Optional[str]
-            Set the type of interaction for substructure. Only 'Donor', 'Acceptor', 'Aromatic', and 'Hydrophobe' is
-            allowed!
-        :return:
+            Set the type of interaction for substructure. Only ``'Donor'``, ``'Acceptor'``, ``'Aromatic'``, and
+            ``'Hydrophobe'`` are allowed.
+        :return: list
+            Updated ``self.features_list`` containing the newly matched custom features.
         """
         if self._features_is_batch:
             raise ValueError(
                 "add_feats() operates on a single molecule's feature list. Call calc_pharm() on a single molecule first."
             )
+        if mol is None:
+            raise ValueError("mol cannot be None.")
+        if not isinstance(mol, Chem.Mol):
+            raise TypeError(f"mol must be an RDKit Chem.Mol, got {mol.__class__.__name__}.")
+        if not isinstance(substruct, str) or not substruct.strip():
+            raise ValueError(f"Invalid SMARTS pattern: {substruct!r}")
+        pattern = Chem.MolFromSmarts(substruct)
+        if pattern is None or pattern.GetNumAtoms() == 0:
+            raise ValueError(f"Invalid SMARTS pattern: {substruct!r}")
+        if type not in ("Donor", "Acceptor", "Aromatic", "Hydrophobe"):
+            raise ValueError(
+                f"Type {type} not supported! Only 'Donor', 'Acceptor', 'Aromatic', and 'Hydrophobe' is allowed!"
+            )
+
+        # find matches before initializing/mutating self.features_list
+        matches = find_matches(mol, [pattern])
+
         if self.features_list is None:
             self.features_list = []
-
-        # convert substruct smarts string into ROMol
-        query = [Chem.MolFromSmarts(substruct)]
-
-        # find matches
-        matches = find_matches(mol, query)
-
-        # check type
-        if type == 'Donor' or type == 'Acceptor' or type == 'Aromatic' or type == 'Hydrophobe':
-            pass
-        else:
-            raise ValueError(f"Type {type} not supported! Only 'Donor', 'Acceptor', 'Aromatic', and 'Hydrophobe' is "
-                             f"allowed!")
 
         # obtain specific data from each match
         for match in matches:
@@ -330,29 +361,32 @@ class Pharmacophore:
         (writing ``<dir>/<mol_name>_pharmacophore.pml``). For multiple molecules, ``savepath`` must be an
         output directory and writes ``<mol_name>_pharmacophore.pml`` per molecule with molecule-prefixed
         PyMOL object and group names.
+
         :param feature_list: Optional[list]
             A feature list from ``calc_pharm(mol)``, a list of per-molecule feature lists from
             ``calc_pharm(mols)``, or ``None`` to use the last result stored by ``calc_pharm()``.
-        :param mol_names: Optional[Union[str, list[str]]] = None
+        :param mol_names: Optional[Union[str, list[str]]]
             Optional molecule name(s) used for ``<mol_name>_pharmacophore.pml`` filenames and PyMOL object prefixes.
             Defaults to names recorded by ``calc_pharm()`` or ``Mol_0``, ``Mol_1``, etc.
-        :param type: str = "sphere"
-            Set the pharmacophore representation. Can be "sphere" or "surface". If surface is used, transparency can be
-            set for each pharmacophore.
-        :param sphere_size: float = 0.7
-            Set size of spheres.
-        :param transparency: float = 0.2
-            Set the transparency of pharmacophore. Only works when the pharmacophore type is set to "surface".
+        :param type: str
+            Set the pharmacophore representation. Can be ``"sphere"`` (default) or ``"surface"``. If surface is used,
+            transparency can be set for each pharmacophore.
+        :param sphere_size: float
+            Set size of spheres. Must be a positive finite number. Defaults to ``0.7``.
+        :param transparency: float
+            Set the transparency of pharmacophore in ``[0.0, 1.0]``. Only applies when ``type="surface"``.
+            Defaults to ``0.2``.
         :param color: Optional[dict]
             Set color for the pharmacophores. Must be given as ``{family: color}`` where color is a tuple for RGB
             or a string for a specific color to be translated into RGB format.
-        :param savepath: Optional[Union[str, os.PathLike]] = None
+        :param savepath: Optional[Union[str, os.PathLike]]
             Required ``.pml`` file path (single molecule) or output directory path (single or multiple molecules).
         :return: Union[str, list[str]]
             Written ``.pml`` path for a single molecule, or list of written paths for multiple molecules.
         """
         if type not in ("sphere", "surface"):
             raise ValueError(f"Issue with type {type!r}! Only 'sphere' or 'surface' allowed!")
+        sphere_size, transparency = _validate_pml_render_params(sphere_size, transparency)
 
         batches, resolved_names, is_multi = self._normalize_feature_batches(feature_list, mol_names)
         out_paths, safe_names = resolve_pml_output_paths(savepath, resolved_names, suffix="pharmacophore")
@@ -490,6 +524,7 @@ def _write_single_features_pml(
     verbose: bool = True,
 ) -> None:
     """Write a PyMOL ``.pml`` script for one molecule's pharmacophore features."""
+    sphere_size, transparency = _validate_pml_render_params(sphere_size, transparency)
     resolved_colors = resolve_color_palette(FEATURE_COLORS, color)
     with open(savepath, "w") as f:
         if verbose:
@@ -669,9 +704,13 @@ def find_matches(mol: Optional[Chem.Mol] = None, patterns: Optional[list[Chem.Mo
 def _compute_match_centroid(mol, matched_pattern):
     """
     Support function to calculate centroid of matches between query molecule and features.
-    :param mol:
-    :param matched_pattern:
-    :return:
+
+    :param mol: Chem.Mol
+        Query molecule with at least one conformer.
+    :param matched_pattern: Sequence[int]
+        Matched atom indices in ``mol``.
+    :return: tuple[float, float, float]
+        3D centroid coordinates ``(x, y, z)``.
     """
     conf = mol.GetConformer()
     positions = [conf.GetAtomPosition(i) for i in matched_pattern]
