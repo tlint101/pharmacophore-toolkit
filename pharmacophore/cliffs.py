@@ -181,6 +181,78 @@ def _normalize_cliff_layers(
     }
 
 
+_DEFAULT_CLIFF_CHECKBOX_LABELS: dict[str, str] = {
+    "ElecPos": "ElecPos (Blue)",
+    "ElecNeg": "ElecNeg (Red)",
+    "HydroFav": "HydroFav (Green)",
+    "StericUnfav": "StericUnfav (Gold)",
+}
+
+
+def _cliff_checkbox_label(layer_name: str, hex_map: dict[str, str]) -> str:
+    """Return default cliff checkbox label, or ``'<Layer> (<HEX>)'`` when color is overridden."""
+    current_hex = hex_map.get(layer_name, FIELD_HEX_COLORS[layer_name]).upper()
+    default_hex = FIELD_HEX_COLORS[layer_name].upper()
+    if current_hex == default_hex:
+        return _DEFAULT_CLIFF_CHECKBOX_LABELS[layer_name]
+    return f"{layer_name} ({current_hex})"
+
+
+def _resolve_viewer_layer_groups(init_layers: list[str]) -> tuple[list[str], list[str]]:
+    """Return ``(active_group, explored_group)`` layer lists bound to the Active/Explored checkboxes."""
+    active_sel = [l for l in init_layers if l in _ACTIVE_LAYERS]
+    explored_sel = [l for l in init_layers if l in _EXPLORED_LAYERS]
+    return (
+        active_sel if active_sel else list(_ACTIVE_LAYERS),
+        explored_sel if explored_sel else ["ExploredShape", "ExploredHydrophobic"],
+    )
+
+
+def _encode_u8_zrle(q: np.ndarray) -> bytes:
+    """Losslessly zero-RLE encode a 1D ``uint8`` array (``0`` followed by run length ``1..255``)."""
+    flat = np.asarray(q, dtype=np.uint8).ravel(order="C")
+    n = flat.size
+    if n == 0:
+        return b""
+    out = bytearray()
+    nz = np.flatnonzero(flat)
+    pos = 0
+    for idx in nz.tolist():
+        zrun = idx - pos
+        while zrun > 0:
+            chunk = 255 if zrun > 255 else zrun
+            out.append(0)
+            out.append(chunk)
+            zrun -= chunk
+        out.append(int(flat[idx]))
+        pos = idx + 1
+    zrun = n - pos
+    while zrun > 0:
+        chunk = 255 if zrun > 255 else zrun
+        out.append(0)
+        out.append(chunk)
+        zrun -= chunk
+    return bytes(out)
+
+
+def _decode_u8_zrle(raw: bytes) -> np.ndarray:
+    """Decode bytes produced by :func:`_encode_u8_zrle` back to a 1D ``uint8`` array."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0:
+            if i + 1 >= n:
+                raise ValueError("Truncated zero-RLE stream.")
+            out.extend(bytes(raw[i + 1]))
+            i += 2
+        else:
+            out.append(b)
+            i += 1
+    return np.frombuffer(bytes(out), dtype=np.uint8)
+
+
 def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[float, float, float]], dict[str, str]]:
     rgb_map = resolve_color_palette(FIELD_COLORS, color)
     hex_map = dict(FIELD_HEX_COLORS)
@@ -1052,6 +1124,8 @@ class Cliffs:
         self._charge_method: str = "mmff"
         self._mol_fields: Optional[list[dict[str, np.ndarray]]] = None
         self._protein_occ_grid: Optional[np.ndarray] = None
+        self._protein_pdb_data: Optional[str] = None
+        self._pocket_sels_cache: Optional[list[dict]] = None
         self._sim_cache: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._fields_cache: dict[tuple, dict[str, np.ndarray]] = {}
         self._base_fields_cache: dict[bool, dict[str, np.ndarray]] = {}
@@ -2130,6 +2204,25 @@ class Cliffs:
             field_kwargs=field_kwargs,
         )
 
+    def _get_protein_pdb_text(self) -> Optional[str]:
+        """Read and cache receptor PDB text once when ``protein_path`` is configured."""
+        if self.protein_path is None:
+            return None
+        if self._protein_pdb_data is None:
+            with open(self.protein_path, "r") as f:
+                self._protein_pdb_data = f.read()
+        return self._protein_pdb_data
+
+    def _get_series_pocket_sels(self) -> list[dict]:
+        """Build and cache deduplicated 3Dmol pocket selectors across the full ligand series."""
+        if self.protein_path is None or self._pli is None:
+            return []
+        if self._pocket_sels_cache is None:
+            self._pocket_sels_cache = _build_pocket_sels(
+                self._pli._get_pocket_residues(include_waters=False)
+            )
+        return self._pocket_sels_cache
+
     def _build_viewer_scene_spec(
         self,
         mol_idx: int,
@@ -2151,19 +2244,13 @@ class Cliffs:
                 {
                     "name": lname,
                     "dx": grid_to_opendx(grid, self.origin, self.spacing, label=lname),
-                    "color": hex_map.get(lname, FIELD_HEX_COLORS["ElecPos"]),
+                    "color": hex_map.get(lname, FIELD_HEX_COLORS[lname]),
                     "isoval": float(isolevel),
                     "opacity": float(opacity),
                 }
             )
-        pdb_text = None
-        pocket_sels: list[dict] = []
-        if self.protein_path is not None and self._pli is not None:
-            with open(self.protein_path, "r") as f:
-                pdb_text = f.read()
-            pocket_sels = _build_pocket_sels(
-                self._pli._get_pocket_residues(mol=mol_idx, include_waters=False)
-            )
+        pdb_text = self._get_protein_pdb_text() if self._pli is not None else None
+        pocket_sels = list(self._get_series_pocket_sels())
 
         return {
             "mol_name": self.mol_names[mol_idx],
@@ -2187,6 +2274,10 @@ class Cliffs:
         import ipywidgets as widgets
         from IPython.display import display
 
+        active_group, explored_group = _resolve_viewer_layer_groups(init_layers)
+        iso_min = min(0.01, float(init_isolevel))
+        iso_max = max(0.99, float(init_isolevel))
+
         mol_dd = widgets.Dropdown(
             options=[(f"{nm} ({self._activities[i]:.2f})", i) for i, nm in enumerate(self.mol_names)],
             value=init_idx,
@@ -2200,16 +2291,36 @@ class Cliffs:
             style={"description_width": "initial"},
         )
         iso_slider = widgets.FloatSlider(
-            value=init_isolevel, min=0.10, max=0.90, step=0.05, description="Isolevel:"
+            value=init_isolevel, min=iso_min, max=iso_max, step=0.01, description="Isolevel:"
         )
         opa_slider = widgets.FloatSlider(
-            value=init_opacity, min=0.15, max=0.95, step=0.05, description="Opacity:"
+            value=init_opacity, min=0.0, max=1.0, step=0.01, description="Opacity:"
         )
         cb_layout = widgets.Layout(width="auto", margin="0 10px 0 0")
-        cb_epos = widgets.Checkbox(value="ElecPos" in init_layers, description="ElecPos (Blue)", indent=False, layout=cb_layout)
-        cb_eneg = widgets.Checkbox(value="ElecNeg" in init_layers, description="ElecNeg (Red)", indent=False, layout=cb_layout)
-        cb_hfav = widgets.Checkbox(value="HydroFav" in init_layers, description="HydroFav (Green)", indent=False, layout=cb_layout)
-        cb_sunf = widgets.Checkbox(value="StericUnfav" in init_layers, description="StericUnfav (Gold)", indent=False, layout=cb_layout)
+        cb_epos = widgets.Checkbox(
+            value="ElecPos" in init_layers,
+            description=_cliff_checkbox_label("ElecPos", hex_map),
+            indent=False,
+            layout=cb_layout,
+        )
+        cb_eneg = widgets.Checkbox(
+            value="ElecNeg" in init_layers,
+            description=_cliff_checkbox_label("ElecNeg", hex_map),
+            indent=False,
+            layout=cb_layout,
+        )
+        cb_hfav = widgets.Checkbox(
+            value="HydroFav" in init_layers,
+            description=_cliff_checkbox_label("HydroFav", hex_map),
+            indent=False,
+            layout=cb_layout,
+        )
+        cb_sunf = widgets.Checkbox(
+            value="StericUnfav" in init_layers,
+            description=_cliff_checkbox_label("StericUnfav", hex_map),
+            indent=False,
+            layout=cb_layout,
+        )
         cb_act = widgets.Checkbox(
             value=any(l in init_layers for l in _ACTIVE_LAYERS),
             description="Active Fields",
@@ -2241,9 +2352,9 @@ class Cliffs:
             if cb_sunf.value:
                 vis.append("StericUnfav")
             if cb_act.value:
-                vis.extend(_ACTIVE_LAYERS)
+                vis.extend(active_group)
             if cb_exp.value:
-                vis.extend(("ExploredShape", "ExploredHydrophobic"))
+                vis.extend(explored_group)
 
             scene = self._build_viewer_scene_spec(
                 mol_idx=mol_dd.value,
@@ -2311,7 +2422,10 @@ class Cliffs:
         """Build self-contained HTML/JS volumetric viewer payload for Marimo notebooks."""
         self._ensure_mol_fields()
         consensus_fields = self.calc_fields(mode="consensus", **field_kwargs)
-        layers_to_pack = list(_CLIFF_LAYERS) + list(_ACTIVE_LAYERS) + ["ExploredShape", "ExploredHydrophobic"]
+        layers_to_pack = list(_ALL_FIELD_LAYERS)
+        active_group, explored_group = _resolve_viewer_layer_groups(init_layers)
+        iso_min = min(0.01, float(init_isolevel))
+        iso_max = max(0.99, float(init_isolevel))
 
         def _pack_u8(arr: np.ndarray) -> dict:
             arr = np.asarray(arr, dtype=np.float64)
@@ -2328,7 +2442,8 @@ class Cliffs:
             return {
                 "vmin": round(vmin, 5),
                 "vmax": round(vmax, 5),
-                "b64": base64.b64encode(q.tobytes()).decode("ascii"),
+                "enc": "zrle",
+                "b64": base64.b64encode(_encode_u8_zrle(q)).decode("ascii"),
             }
 
         consensus_packed = {lname: _pack_u8(consensus_fields[lname]) for lname in layers_to_pack}
@@ -2344,14 +2459,8 @@ class Cliffs:
                 }
             )
 
-        pdb_text = None
-        pocket_sels: list[dict] = []
-        if self.protein_path is not None and self._pli is not None:
-            with open(self.protein_path, "r") as f:
-                pdb_text = f.read()
-            pocket_sels = _build_pocket_sels(
-                self._pli._get_pocket_residues(include_waters=False)
-            )
+        pdb_text = self._get_protein_pdb_text() if self._pli is not None else None
+        pocket_sels = self._get_series_pocket_sels()
 
         grid_meta = {
             "shape": [int(d) for d in self.grid_shape],
@@ -2375,8 +2484,8 @@ class Cliffs:
               <option value="consensus">Consensus</option>
               <option value="molecule">Per-Molecule Cliffs</option>
             </select>
-            <label>Iso <input id="iso" type="range" min="0.10" max="0.90" step="0.05" value="{init_isolevel:.2f}" style="width:85px"><span id="isoVal">{init_isolevel:.2f}</span></label>
-            <label>Opacity <input id="opa" type="range" min="0.15" max="0.95" step="0.05" value="{init_opacity:.2f}" style="width:75px"><span id="opaVal">{init_opacity:.2f}</span></label>
+            <label>Iso <input id="iso" type="range" min="{iso_min:g}" max="{iso_max:g}" step="0.01" value="{init_isolevel:g}" style="width:85px"><span id="isoVal">{init_isolevel:.2f}</span></label>
+            <label>Opacity <input id="opa" type="range" min="0" max="1" step="0.01" value="{init_opacity:g}" style="width:75px"><span id="opaVal">{init_opacity:.2f}</span></label>
             {export_controls_html}
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
@@ -2393,6 +2502,9 @@ class Cliffs:
         <script>
         const GRID = {json_for_script(grid_meta)};
         const COLORS = {json_for_script(hex_map)};
+        const DEFAULT_COLORS = {json_for_script(FIELD_HEX_COLORS)};
+        const ACTIVE_GROUP = {json_for_script(active_group)};
+        const EXPLORED_GROUP = {json_for_script(explored_group)};
         const CONSENSUS = {json_for_script(consensus_packed)};
         const MOLS = {json_for_script(mols_payload)};
         const PROTEIN = {json_for_script(pdb_text)};
@@ -2407,10 +2519,34 @@ class Cliffs:
         molSel.value = "{init_idx}";
         modeSel.value = "{init_mode if init_mode in ('consensus', 'molecule') else 'consensus'}";
         const viewer = $3Dmol.createViewer(box, {{backgroundColor: "white"}});
+        const dxCache = Object.create(null);
 
-        function unpackToDX(packed) {{
+        function decodeBytes(packed) {{
           const bin = atob(packed.b64);
-          const n = bin.length;
+          const [nx, ny, nz] = GRID.shape;
+          const total = nx * ny * nz;
+          if (packed.enc !== "zrle") {{
+            const raw = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+            return raw;
+          }}
+          const out = new Uint8Array(total);
+          let p = 0;
+          for (let i = 0; i < bin.length; ) {{
+            const b = bin.charCodeAt(i++);
+            if (b === 0) {{
+              p += bin.charCodeAt(i++);
+            }} else {{
+              out[p++] = b;
+            }}
+          }}
+          return out;
+        }}
+
+        function unpackToDX(packed, cacheKey) {{
+          if (cacheKey && dxCache[cacheKey]) return dxCache[cacheKey];
+          const bytes = decodeBytes(packed);
+          const n = bytes.length;
           const [nx, ny, nz] = GRID.shape;
           const [ox, oy, oz] = GRID.origin;
           const sp = GRID.spacing;
@@ -2427,7 +2563,7 @@ class Cliffs:
           for (let i = 0; i < n; i += 3) {{
             const row = [];
             for (let k = 0; k < 3 && (i + k) < n; k++) {{
-              const v = packed.vmin + (bin.charCodeAt(i + k) / 255.0) * span;
+              const v = packed.vmin + (bytes[i + k] / 255.0) * span;
               row.push(v.toFixed(4));
             }}
             lines.push(row.join(" "));
@@ -2437,7 +2573,9 @@ class Cliffs:
           lines.push('component "positions" value 1');
           lines.push('component "connections" value 2');
           lines.push('component "data" value 3');
-          return lines.join("\\n") + "\\n";
+          const dx = lines.join("\\n") + "\\n";
+          if (cacheKey) dxCache[cacheKey] = dx;
+          return dx;
         }}
 
         function render(recenter=false) {{
@@ -2459,14 +2597,16 @@ class Cliffs:
 
           const active = [];
           document.querySelectorAll(".lyr:checked").forEach(el => active.push(el.value));
-          if (document.getElementById("cbAct").checked) active.push("ActiveNeg", "ActivePos", "ActiveHydrophobic");
-          if (document.getElementById("cbExp").checked) active.push("ExploredShape", "ExploredHydrophobic");
+          if (document.getElementById("cbAct").checked) active.push(...ACTIVE_GROUP);
+          if (document.getElementById("cbExp").checked) active.push(...EXPLORED_GROUP);
 
           active.forEach(lname => {{
-            const packed = (mode === "molecule" && MOLS[idx].cliffs[lname]) ? MOLS[idx].cliffs[lname] : CONSENSUS[lname];
+            const isMolCliff = (mode === "molecule" && Boolean(MOLS[idx].cliffs[lname]));
+            const packed = isMolCliff ? MOLS[idx].cliffs[lname] : CONSENSUS[lname];
             if (!packed || packed.vmax <= iso) return;
-            const dx = unpackToDX(packed);
-            viewer.addVolumetricData(dx, "dx", {{isoval: iso, color: COLORS[lname] || "{FIELD_HEX_COLORS['ElecPos']}", opacity: opa, smoothness: 1}});
+            const cacheKey = isMolCliff ? `m:${{idx}}:${{lname}}` : `c:${{lname}}`;
+            const dx = unpackToDX(packed, cacheKey);
+            viewer.addVolumetricData(dx, "dx", {{isoval: iso, color: COLORS[lname] || DEFAULT_COLORS[lname], opacity: opa, smoothness: 1}});
           }});
           if (recenter) viewer.zoomTo({{model: -1}});
           viewer.render();
