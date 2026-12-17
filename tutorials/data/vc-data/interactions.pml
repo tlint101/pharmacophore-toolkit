@@ -8,10 +8,11 @@ set_color CHEMBL3589596_1_pli_hydrophobic_color, [0.1804, 0.5451, 0.3412]
 set_color CHEMBL3589596_1_pli_pi_stacking_color, [0.8549, 0.6471, 0.1255]
 set_color CHEMBL3589596_1_pli_cation_pi_color, [0.8549, 0.6471, 0.1255]
 set_color CHEMBL3589596_1_pli_ionic_color, [0.7294, 0.3333, 0.8275]
+set_color CHEMBL3589596_1_pli_metal_color, [0.4392, 0.5020, 0.5647]
 set_color CHEMBL3589596_1_pli_clash_color, [0.8627, 0.0784, 0.2353]
 recolor
 
-select CHEMBL3589596_1_pli_pocket_residues, polymer.protein and ((chain A and resi 156) or (chain A and resi 159) or (chain A and resi 229) or (chain A and resi 234) or (chain A and resi 339) or (chain A and resi 343) or (chain A and resi 366))
+select CHEMBL3589596_1_pli_pocket_residues, polymer.protein and ((chain A and resi 156) or (chain A and resi 159) or (chain A and resi 229) or (chain A and resi 234) or (chain A and resi 339) or (chain A and resi 366))
 deselect
 show lines, CHEMBL3589596_1_pli_pocket_residues
 set line_width, 3.0, CHEMBL3589596_1_pli_pocket_residues
@@ -27,16 +28,6 @@ set dash_width, 5.0, CHEMBL3589596_1_hbond_SER159_1
 set dash_radius, 0.12, CHEMBL3589596_1_hbond_SER159_1
 hide labels, CHEMBL3589596_1_hbond_SER159_1
 
-pseudoatom _pli_tmp_a, pos=[128.969, 140.516, 92.432]
-pseudoatom _pli_tmp_b, pos=[128.683, 138.059, 90.017]
-distance CHEMBL3589596_1_hbond_ASN343_2, _pli_tmp_a, _pli_tmp_b
-delete _pli_tmp_a
-delete _pli_tmp_b
-set dash_color, CHEMBL3589596_1_pli_hbond_color, CHEMBL3589596_1_hbond_ASN343_2
-set dash_width, 5.0, CHEMBL3589596_1_hbond_ASN343_2
-set dash_radius, 0.12, CHEMBL3589596_1_hbond_ASN343_2
-hide labels, CHEMBL3589596_1_hbond_ASN343_2
-
-group CHEMBL3589596_1_pli_interactions, CHEMBL3589596_1_pli_pocket_residues CHEMBL3589596_1_hbond_SER159_1 CHEMBL3589596_1_hbond_ASN343_2
+group CHEMBL3589596_1_pli_interactions, CHEMBL3589596_1_pli_pocket_residues CHEMBL3589596_1_hbond_SER159_1
 set auto_zoom, on
 zoom CHEMBL3589596_1_pli_pocket_residues, 6

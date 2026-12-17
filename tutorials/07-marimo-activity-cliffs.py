@@ -8,7 +8,7 @@ app = marimo.App(width="full")
 def _(mo):
     mo.md(r"""
     # Marimo - Activity Cliffs
-    The following notebook demos usage of the pharmacophore-toolkit activity cliffs in Marimo notebooks. This notebook essentially follows the same format and scripts as seen in the Jupyter notebook tutorial [03-activity_cliffs.ipynb]([03-.ipynb](https://github.com/tlint101/pharmacophore-toolkit/blob/main/tutorials/03-activity_cliffs.ipynb))
+    The following notebook demos usage of the pharmacophore-toolkit activity cliffs in Marimo notebooks. This notebook essentially follows the same format and scripts as seen in the Jupyter notebook tutorial [03-activity_cliffs.ipynb](https://github.com/tlint101/pharmacophore-toolkit/blob/main/tutorials/03-activity_cliffs.ipynb)
 
     **NOTE:** This notebook will not render in GitHub. It should be downloaded on your machine and rendered in Marimo instead.
     """)
@@ -32,7 +32,7 @@ def _(mo):
     mo.md(r"""
     ## Prepare Dataset
 
-    Molecules for this demo will be [Zaprinast](https://en.wikipedia.org/wiki/Zaprinast) and [Sildenafil](https://en.wikipedia.org/wiki/Sildenafil). The latter is more commonly known on teh market as Viagra, while the former is an unsuccessful clinical drug candidate and precursor. Both molecules are Phosphodiesterase 5 (PDE5) inhibitors. Their IC50 values were obtained from [MedChemExpress](https://www.medchemexpress.com).
+    Molecules for this demo will be [Zaprinast](https://en.wikipedia.org/wiki/Zaprinast) and [Sildenafil](https://en.wikipedia.org/wiki/Sildenafil). The latter is more commonly known on the market as Viagra, while the former is an unsuccessful clinical drug candidate and precursor. Both molecules are Phosphodiesterase 5 (PDE5) inhibitors. Their IC50 values were obtained from [MedChemExpress](https://www.medchemexpress.com).
 
     As the two are structurally related and contain a wide difference in pIC50 values (~2 log difference), they serve as an interesting test for the Structure Activity Relationship (SAR) module.
     """)
@@ -42,7 +42,7 @@ def _(mo):
 @app.cell
 def _(pd):
     data = {
-        "name": ["zaprinastat", "sildenafil"],
+        "name": ["zaprinast", "sildenafil"],
         "smiles": [
             "O=C1C2=C(N=NN2)NC(C3=CC=CC=C3OCCC)=N1",
             "CCCC1=NN(C2=C1N=C(NC2=O)C3=C(C=CC(=C3)S(=O)(=O)N4CCN(CC4)C)OCC)C"
@@ -60,7 +60,7 @@ def _(pd):
 def _(mo):
     mo.md(r"""
     ### Visualize Molecules
-    Before we proceed, we will first visualize the molecules used in this demo. A quick visual inspection shows similar core scaffold between the two molecules. These differences could account for their difference potencies in PED5 inhibition.
+    Before we proceed, we will first visualize the molecules used in this demo. A quick visual inspection shows similar core scaffold between the two molecules. These differences could account for their difference potencies in PDE5 inhibition.
     """)
     return
 
@@ -85,7 +85,7 @@ def _(mo):
     mo.md(r"""
     ## Structure Activity Relationship
 
-    To explore the different structures of the two molecules, the **SAR()** class will be instantiated. The **SAR()** class requires a pd.Dataframe of the data with a columns for the structure smiles and activity. The activity is, presumably, the IC50 value for the query moelcule. Internally, the **SAR()** class will convert the activity column into the IC50 range.
+    To explore the different structures of the two molecules, the **SAR()** class will be instantiated. The **SAR()** class requires a pd.Dataframe of the data with a columns for the structure smiles and activity. The activity is, presumably, the IC50 value for the query molecule. Internally, the **SAR()** class will convert the activity column into the IC50 range.
     """)
     return
 
@@ -118,7 +118,7 @@ def _(sar):
 def _(mo):
     mo.md(r"""
     ## Calculating SALI
-    Additionally, the SALI score between a part of molecules can be Calculated. This will continue to use the same DataFrame as given and modified with the **calc_LiPE()** method. The **get_sali()** method will reformat the DataFrame. In this demo, the two molecules are combined into a single row containing the relevant information as well as teh calculated Tanimoto Similarity score and SALI score.
+    Additionally, the SALI score between a part of molecules can be Calculated. This will continue to use the same DataFrame as given and modified with the **calc_LiPE()** method. The **get_sali()** method will reformat the DataFrame. In this demo, the two molecules are combined into a single row containing the relevant information as well as the calculated Tanimoto Similarity score and SALI score.
     """)
     return
 

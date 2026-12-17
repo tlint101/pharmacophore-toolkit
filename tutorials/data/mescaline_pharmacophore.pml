@@ -8,6 +8,7 @@ set_color mescaline_hydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color mescaline_lumpedhydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color mescaline_posionizable_color, [0.0000, 0.7490, 1.0000]
 set_color mescaline_negionizable_color, [0.7294, 0.3333, 0.8275]
+set_color mescaline_znbinder_color, [0.4392, 0.5020, 0.5647]
 pseudoatom mescaline_Acceptor_2, pos=[-3.7007956487890734, -1.6754178892330178, 0.41721988259070153]
 pseudoatom mescaline_Acceptor_3, pos=[-2.673329556223355, 2.9028392558637317, -0.7438624225629216]
 pseudoatom mescaline_Acceptor_4, pos=[-4.51910574128911, 1.0030375033355887, -0.18646147471801772]
@@ -16,17 +17,17 @@ pseudoatom mescaline_Hydrophobe_1, pos=[-1.7634084944586785, 3.94195340995073, -
 pseudoatom mescaline_Hydrophobe_2, pos=[-5.4261748727479775, 1.0065242287114986, -1.2307441878690324]
 pseudoatom mescaline_Hydrophobe_3, pos=[-3.33966015281976, -2.9927118315955545, 0.7163093212750997]
 
-show spheres, mescaline_Acceptor_*
-color mescaline_acceptor_color, mescaline_Acceptor_*
-set sphere_scale, 0.7, mescaline_Acceptor_*
+show spheres, mescaline_Acceptor_2 or mescaline_Acceptor_3 or mescaline_Acceptor_4
+color mescaline_acceptor_color, mescaline_Acceptor_2 or mescaline_Acceptor_3 or mescaline_Acceptor_4
+set sphere_scale, 0.7, mescaline_Acceptor_2 or mescaline_Acceptor_3 or mescaline_Acceptor_4
 
-show spheres, mescaline_Aromatic_*
-color mescaline_aromatic_color, mescaline_Aromatic_*
-set sphere_scale, 0.7, mescaline_Aromatic_*
+show spheres, mescaline_Aromatic_1
+color mescaline_aromatic_color, mescaline_Aromatic_1
+set sphere_scale, 0.7, mescaline_Aromatic_1
 
-show spheres, mescaline_Hydrophobe_*
-color mescaline_hydrophobe_color, mescaline_Hydrophobe_*
-set sphere_scale, 0.7, mescaline_Hydrophobe_*
+show spheres, mescaline_Hydrophobe_1 or mescaline_Hydrophobe_2 or mescaline_Hydrophobe_3
+color mescaline_hydrophobe_color, mescaline_Hydrophobe_1 or mescaline_Hydrophobe_2 or mescaline_Hydrophobe_3
+set sphere_scale, 0.7, mescaline_Hydrophobe_1 or mescaline_Hydrophobe_2 or mescaline_Hydrophobe_3
 
 python
 import math as _math

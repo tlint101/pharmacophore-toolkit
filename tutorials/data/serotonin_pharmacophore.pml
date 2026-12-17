@@ -8,17 +8,18 @@ set_color serotonin_hydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color serotonin_lumpedhydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color serotonin_posionizable_color, [0.0000, 0.7490, 1.0000]
 set_color serotonin_negionizable_color, [0.7294, 0.3333, 0.8275]
+set_color serotonin_znbinder_color, [0.4392, 0.5020, 0.5647]
 pseudoatom serotonin_Donor_1, pos=[-0.8973394405866356, -2.2339928518128245, 0.16926424955326683]
 pseudoatom serotonin_Aromatic_1, pos=[-1.8488193745711363, 0.28046047863089374, -0.18979012903776135]
 pseudoatom serotonin_Aromatic_2, pos=[-0.3807464011518379, -1.2713835572401853, -0.200729372039918]
 
-show spheres, serotonin_Donor_*
-color serotonin_donor_color, serotonin_Donor_*
-set sphere_scale, 0.7, serotonin_Donor_*
+show spheres, serotonin_Donor_1
+color serotonin_donor_color, serotonin_Donor_1
+set sphere_scale, 0.7, serotonin_Donor_1
 
-show spheres, serotonin_Aromatic_*
-color serotonin_aromatic_color, serotonin_Aromatic_*
-set sphere_scale, 0.7, serotonin_Aromatic_*
+show spheres, serotonin_Aromatic_1 or serotonin_Aromatic_2
+color serotonin_aromatic_color, serotonin_Aromatic_1 or serotonin_Aromatic_2
+set sphere_scale, 0.7, serotonin_Aromatic_1 or serotonin_Aromatic_2
 
 python
 import math as _math

@@ -8,6 +8,7 @@ set_color psilocin_hydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color psilocin_lumpedhydrophobe_color, [0.1804, 0.5451, 0.3412]
 set_color psilocin_posionizable_color, [0.0000, 0.7490, 1.0000]
 set_color psilocin_negionizable_color, [0.7294, 0.3333, 0.8275]
+set_color psilocin_znbinder_color, [0.4392, 0.5020, 0.5647]
 pseudoatom psilocin_Donor_1, pos=[-0.9079048054626491, -2.273514568696311, 0.18159371873241614]
 pseudoatom psilocin_Acceptor_1, pos=[2.7823527868743723, -2.323157111361419, -1.9953865738341623]
 pseudoatom psilocin_Aromatic_1, pos=[-1.8302781079689001, 0.2747279625010338, -0.19357889519840255]
@@ -16,21 +17,21 @@ pseudoatom psilocin_Hydrophobe_1, pos=[3.1103421091283114, -2.4809486937177208, 
 pseudoatom psilocin_Hydrophobe_2, pos=[3.9546599621423413, -3.178497680448727, -1.9440975268745984]
 pseudoatom psilocin_Hydrophobe_3, pos=[2.5940135783682217, -1.9411912893430172, -3.3708182112527716]
 
-show spheres, psilocin_Donor_*
-color psilocin_donor_color, psilocin_Donor_*
-set sphere_scale, 0.7, psilocin_Donor_*
+show spheres, psilocin_Donor_1
+color psilocin_donor_color, psilocin_Donor_1
+set sphere_scale, 0.7, psilocin_Donor_1
 
-show spheres, psilocin_Acceptor_*
-color psilocin_acceptor_color, psilocin_Acceptor_*
-set sphere_scale, 0.7, psilocin_Acceptor_*
+show spheres, psilocin_Acceptor_1
+color psilocin_acceptor_color, psilocin_Acceptor_1
+set sphere_scale, 0.7, psilocin_Acceptor_1
 
-show spheres, psilocin_Aromatic_*
-color psilocin_aromatic_color, psilocin_Aromatic_*
-set sphere_scale, 0.7, psilocin_Aromatic_*
+show spheres, psilocin_Aromatic_1 or psilocin_Aromatic_2
+color psilocin_aromatic_color, psilocin_Aromatic_1 or psilocin_Aromatic_2
+set sphere_scale, 0.7, psilocin_Aromatic_1 or psilocin_Aromatic_2
 
-show spheres, psilocin_Hydrophobe_*
-color psilocin_hydrophobe_color, psilocin_Hydrophobe_*
-set sphere_scale, 0.7, psilocin_Hydrophobe_*
+show spheres, psilocin_Hydrophobe_1 or psilocin_Hydrophobe_2 or psilocin_Hydrophobe_3
+color psilocin_hydrophobe_color, psilocin_Hydrophobe_1 or psilocin_Hydrophobe_2 or psilocin_Hydrophobe_3
+set sphere_scale, 0.7, psilocin_Hydrophobe_1 or psilocin_Hydrophobe_2 or psilocin_Hydrophobe_3
 
 python
 import math as _math

@@ -8,7 +8,7 @@ app = marimo.App(width="full")
 def _(mo):
     mo.md(r"""
     # Pharmacophore-Toolkit in Marimo
-    The following notebook demos usage of the pharmacophore-toolkit in Marimo notebooks. This notebook essentially follows the same format and scripts as seen in the Jupyter notebook tutorial [01-pharmacophore_tutorial.ipynb]([01-pharmacophore_tutorial.ipynb](https://github.com/tlint101/pharmacophore-toolkit/blob/main/tutorials/01-pharmacophore_tutorial.ipynb))
+    The following notebook demos usage of the pharmacophore-toolkit in Marimo notebooks. This notebook essentially follows the same format and scripts as seen in the Jupyter notebook tutorial [01-pharmacophore_tutorial.ipynb](https://github.com/tlint101/pharmacophore-toolkit/blob/main/tutorials/01-pharmacophore_tutorial.ipynb)
 
     **NOTE:** This notebook will not render in GitHub. It should be downloaded on your machine and rendered in Marimo instead.
     """)
@@ -22,8 +22,6 @@ def _():
     from rdkit.Chem import AllChem, rdMolAlign
     from rdkit.Chem.Draw import MolsToGridImage
     from pharmacophore import Pharmacophore, Draw, View
-    from pharmacophore.constants import INTERACTIVE_COLORS
-    import py3Dmol
 
     return (
         AllChem,
@@ -107,7 +105,7 @@ def _(mols_h, rdMolAlign):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    #### Optional
+    ### Optional
     Because the molecules in this tutorial were rendered from SMILES strings, the 3D conformation will need to be saved. In this case, the conformation will be saved in .sdf format. This is done as follows:
     """)
     return
@@ -161,7 +159,7 @@ def _(Pharmacophore, mol_name, mols_noH):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    #### Optional—Custom Features
+    ### Optional—Custom Features
     If the "default" or "RDKit" features are not suitable for a project, users can set their own features. This requires a dictionary in 'feature_name':[SMARTS string] format. An example is given to identify all aromatic carbon atoms.
     """)
     return
@@ -186,10 +184,10 @@ def _(pharma):
 def _(mo):
     mo.md(r"""
     ### Checking Features
-    Features used for a given model can be dispalyed using the feature_types() method.
+    Features used for a given model can be displayed using the feature_types() method.
     Output default features. Can be used to output features associated with rdkit using the "features" param.
 
-    **NOTE:** Setting the feature types will overwrite the stored value. In this case, it is set to the custom_feat dictionary from above. In this example, the Pharmacophore() class will be reinitialized to use the default features.
+    **NOTE:** Passing `features` to `to_df()` only applies to that call without overwriting `pharma.features` (which remains `'default'` above). To persist custom features on an instance, pass `features=custom_feat` when initializing `Pharmacophore(features=custom_feat)`.
     """)
     return
 
@@ -205,7 +203,7 @@ def _(Pharmacophore):
 def _(mo):
     mo.md(r"""
     ## Generate Pharmacophore Features
-    The following script will generate pharmacophore features based on a query molecule. This will take the molecule with the 3D conformaiton generated above and output a list of lists, containing the feature type, matching atom index, and the XYZ position. The features for the serotonin molecule is given as an example.
+    The following script will generate pharmacophore features based on a query molecule. This will take the molecule with the 3D conformation generated above and output a list of lists, containing the feature type, matching atom index, and the XYZ position. The features for the serotonin molecule is given as an example.
 
     Again, the calc_pharm contains a "features" param that can modify the type of features for a molecule. As none is given at for this method or at the initialization of the Pharmacophore class, it will utilize default features.
     """)
@@ -225,11 +223,11 @@ def _(mo):
     mo.md(r"""
     ## Render Pharmacophore Features
 
-    The pharmacophore-toolkit contains a View() class to quickly render the molecules and their pharmacophores in a Jupyter notebook. This requires calling the View() class and the view() method. The parameters includes an RDKit molecule or a list of RDKit molecules and the calculated pharmacophores genereated from calc_pharm().
+    The pharmacophore-toolkit contains a View() class to quickly render the molecules and their pharmacophores in a Jupyter notebook. This requires calling the View() class and the view() method. The parameters includes an RDKit molecule or a list of RDKit molecules and the calculated pharmacophores generated from calc_pharm().
 
-    Additional parameters includes lables and window to label the pharmacophores and adjust the py3dmol window size, respectively.
+    Additional parameters includes labels and window to label the pharmacophores and adjust the py3dmol window size, respectively.
 
-    **NOTE:** This method defaults for Jupyter Notebook. To set to marimo notebooks, use arguemnt type.
+    **NOTE:** This method defaults for Jupyter Notebook. To set to marimo notebooks, use argument type.
     """)
     return
 
@@ -238,7 +236,7 @@ def _(mo):
 def _(View, mols_noH, pharmac):
     v = View(type="marimo")
     single = mols_noH[0]
-    v.view(mols_noH, pharmac, labels=True, window=(500, 500))
+    v.view(single, pharmac, labels=True, window=(500, 500))
     return (v,)
 
 
@@ -263,7 +261,7 @@ def _(mo):
     mo.md(r"""
     ## Output Pharmacophore Features
 
-    As of now, py3Dmol does not include a screenshot feature. Rendering the pharmacophores for each molecule may be easier in PyMOL. The calculated pharmacophore features can be saved as a .pml file and then opened in PyMOL directly with the molecules (in .sdf or .mol2 formate). This will allow users to render the images in higher quality and save the 3D orientation based on user preferences. In this example, the pharmacophores for mescaline will be generated.
+    As of now, py3Dmol does not include a screenshot feature. Rendering the pharmacophores for each molecule may be easier in PyMOL. The calculated pharmacophore features can be saved as a .pml file and then opened in PyMOL directly with the molecules (in .sdf or .mol2 format). This will allow users to render the images in higher quality and save the 3D orientation based on user preferences. In this example, the pharmacophores for mescaline will be generated.
     """)
     return
 
@@ -293,7 +291,7 @@ def _(Draw, mols_noH):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    #### Optional Color Options
+    ### Optional Color Options
     Additionally, the colors on the 2D images can be modified by providing a dictionary for the color parameter in draw_pharm(). The dictionary should be in feature:color format. The feature must match the style given. i.e. same capitalization, spelling, etc. In this example, the custom_feat contains "aromatic" in lower case.
     """)
     return
