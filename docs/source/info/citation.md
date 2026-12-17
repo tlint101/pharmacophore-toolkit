@@ -1,6 +1,6 @@
 # Citation
 
-If you find Pharmacophore-Toolkit useful in your research or work, please consider cite as follows:
+If you find Pharmacophore-Toolkit useful in your research or work, please consider citing as follows:
 
 ```bibtex
 @software{lin_pharmacophore_toolkit,

@@ -15,46 +15,34 @@ author = 'Tony E. Lin'
 
 extensions = [
     'myst_nb',
-    'sphinx_book_theme',
     'sphinx.ext.autodoc',
     'sphinx.ext.viewcode',
-    'sphinx.ext.napoleon',
-    'sphinx.ext.intersphinx',
-    'sphinx.ext.coverage',
-    'IPython.sphinxext.ipython_console_highlighting',
-    'sphinx_design',
 ]
 
 nb_execution_mode = "off"
-nb_execution_allow_errors = False
-nb_execution_raise_on_error = True
-nb_execution_timeout = 480
 
 myst_enable_extensions = [
-    "colon_fence",
     "dollarmath",
-    "html_image",
-    "html_admonition",
 ]
 
-templates_path = ['_templates']
-exclude_patterns = ['**/.ipynb_checkpoints']
+exclude_patterns = [
+    '**/.ipynb_checkpoints',
+    'README.md',
+    'tutorials/data/**',
+    'img/**',
+]
 autoclass_content = 'both'
-
-# mock import
-autodoc_mock_imports = []
 
 source_suffix = {
     ".rst": "restructuredtext",
     ".md": "myst-nb",
     ".ipynb": "myst-nb",
-    ".myst": "myst-nb",
 }
 
 html_theme_options = {
     "repository_url": "https://github.com/tlint101/Pharmacophore-Toolkit",
     "show_toc_level": 3,
-    "path_to_docs": "docs",
+    "path_to_docs": "docs/source",
     "use_source_button": True,
     "use_download_button": True,
     "use_repository_button": True,
@@ -73,4 +61,3 @@ html_theme_options = {
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
 html_theme = 'sphinx_book_theme'
-html_static_path = ['img']
