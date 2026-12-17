@@ -371,11 +371,11 @@ def _mmff94_charges(mol_h: Chem.Mol) -> Optional[np.ndarray]:
 def _compute_charges_and_lipophilicity(
     mol: Chem.Mol,
     charge_method: str = "auto",
-) -> tuple[Chem.Mol, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Compute MMFF94 / Gasteiger atomic partial charges and Wildman-Crippen group logP.
 
-    Returns ``(mol_h, pos_all, q_all, rvdw_all, pos_heavy, rvdw_heavy, signed_logp_weights)``.
+    Returns ``(pos_all, q_all, rvdw_all, pos_heavy, signed_logp_weights)``.
     """
     if not isinstance(charge_method, str) or charge_method.lower() not in ("auto", "mmff", "gasteiger"):
         raise ValueError(
@@ -428,10 +428,9 @@ def _compute_charges_and_lipophilicity(
 
     heavy_idx_arr = np.array(heavy_indices, dtype=int)
     pos_heavy = pos_all[heavy_idx_arr]
-    rvdw_heavy = rvdw_all[heavy_idx_arr]
     lip_weights = group_logp[heavy_idx_arr]
 
-    return mol_h, pos_all, charges, rvdw_all, pos_heavy, rvdw_heavy, lip_weights
+    return pos_all, charges, rvdw_all, pos_heavy, lip_weights
 
 
 _ELEC_LAYERS = frozenset({"ElecPos", "ElecNeg", "ActivePos", "ActiveNeg", "ExploredPos", "ExploredNeg"})
@@ -491,7 +490,7 @@ def _compute_molecule_fields(
     """
     Compute 3D outer-shell electrostatic, compact hydrophobic, and smooth vdW shape grids for one molecule.
     """
-    _, pos_all, charges, rvdw_all, pos_heavy, _, lip_weights = _compute_charges_and_lipophilicity(
+    pos_all, charges, rvdw_all, pos_heavy, lip_weights = _compute_charges_and_lipophilicity(
         mol, charge_method=charge_method
     )
     _, ny, nz = shape
@@ -2242,7 +2241,6 @@ class Cliffs:
                 continue
             dx_layers.append(
                 {
-                    "name": lname,
                     "dx": grid_to_opendx(grid, self.origin, self.spacing, label=lname),
                     "color": hex_map.get(lname, FIELD_HEX_COLORS[lname]),
                     "isoval": float(isolevel),
@@ -2253,7 +2251,6 @@ class Cliffs:
         pocket_sels = list(self._get_series_pocket_sels())
 
         return {
-            "mol_name": self.mol_names[mol_idx],
             "mol_block": mol_block,
             "pdb_text": pdb_text,
             "pocket_sels": pocket_sels,

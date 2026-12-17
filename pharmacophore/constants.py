@@ -76,12 +76,8 @@ FEATURES = {
     "Aromatic": [
         "a1aaaaa1",                           # six-membered aromatic ring
         "a1aaaa1",                            # five-membered aromatic ring
-        "[#6]:1:[#6]:[#6]:[#6]:[#7]:1",       # fused pyrrole ring
-        "[#6]:1:[#6]:[#6]:[#6]:[#6]:[#7]:1",  # fused pyridine ring
     ],
     "Hydrophobe": [
-        "a1aaaaa1",                           # six-membered aromatic ring
-        "a1aaaa1",                            # five-membered aromatic ring
         "[#6]~1~[#6]~[#6]~[#6]~[#6]~[#6]~1",  # six-membered carbon ring
         "[#6]~1~[#6]~[#6]~[#6]~[#6]~1",       # five-membered carbon ring
         # methyl, methylene, methine, halogens

@@ -16,7 +16,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 from rdkit import Chem
-from rdkit.Chem import rdDepictor
 
 from pharmacophore._utils import create_cairo_drawer
 from pharmacophore.pli.io import _format_poseview_label
@@ -221,87 +220,6 @@ def _render_rdkit_cairo(
         atom_pixels[idx] = (float(pt.x) / sx, float(pt.y) / sy)
 
     return image, atom_pixels, eff_s
-
-
-def _prepare_2d_ligand(
-    ligand_no_h: Chem.Mol,
-    canvas_size: tuple[int, int] = (900, 900),
-    padding: float = 0.28,
-    black_and_white: bool = False,
-) -> dict:
-    """
-    Compute a 2D depiction of a heavy-atom ligand on a padded Cairo canvas and map atom/ring pixel
-    positions without mutating the input 3D conformer.
-    """
-    if not isinstance(canvas_size, (tuple, list)) or len(canvas_size) != 2:
-        raise ValueError("canvas_size must be a (width, height) tuple of positive integers.")
-    width, height = int(canvas_size[0]), int(canvas_size[1])
-    if width <= 0 or height <= 0:
-        raise ValueError(f"canvas_size dimensions must be positive, got {(width, height)}.")
-    padding = float(padding)
-    if not (0.0 <= padding < 0.48):
-        raise ValueError(f"padding must satisfy 0.0 <= padding < 0.48, got {padding}.")
-
-    mol_2d = Chem.Mol(ligand_no_h)
-    rdDepictor.Compute2DCoords(mol_2d)
-
-    drawer = create_cairo_drawer(width, height)
-    opts = drawer.drawOptions()
-    opts.padding = padding
-    opts.bondLineWidth = 2.2
-    if black_and_white:
-        opts.useBWAtomPalette()
-
-    drawer.DrawMolecule(mol_2d)
-    drawer.FinishDrawing()
-    png_bytes = drawer.GetDrawingText()
-    image = np.array(Image.open(io.BytesIO(png_bytes)).convert("RGBA"))
-
-    atom_pixels: dict[int, tuple[float, float]] = {}
-    for idx in range(mol_2d.GetNumAtoms()):
-        pt = drawer.GetDrawCoords(idx)
-        atom_pixels[idx] = (float(pt.x), float(pt.y))
-
-    ring_pixels: list[dict] = []
-    for ring in mol_2d.GetRingInfo().AtomRings():
-        coords = np.array([atom_pixels[i] for i in ring], dtype=float)
-        cx, cy = coords.mean(axis=0)
-        is_arom = all(mol_2d.GetAtomWithIdx(i).GetIsAromatic() for i in ring)
-        ring_pixels.append(
-            {
-                "atom_indices": tuple(int(i) for i in ring),
-                "centroid": (float(cx), float(cy)),
-                "is_aromatic": bool(is_arom),
-            }
-        )
-
-    bond_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    bond_lengths: list[float] = []
-    for bond in mol_2d.GetBonds():
-        p0 = atom_pixels[bond.GetBeginAtomIdx()]
-        p1 = atom_pixels[bond.GetEndAtomIdx()]
-        bond_segments.append((p0, p1))
-        bond_lengths.append(float(np.hypot(p1[0] - p0[0], p1[1] - p0[1])))
-
-    bond_pixel_length = float(np.median(bond_lengths)) if bond_lengths else 45.0
-    if atom_pixels:
-        pts = np.array(list(atom_pixels.values()), dtype=float)
-        centroid = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
-    else:
-        centroid = (width / 2.0, height / 2.0)
-
-    return {
-        "mol_2d": mol_2d,
-        "png_bytes": png_bytes,
-        "image": image,
-        "canvas_size": (width, height),
-        "padding": padding,
-        "atom_pixels": atom_pixels,
-        "ring_pixels": ring_pixels,
-        "bond_segments": bond_segments,
-        "bond_pixel_length": bond_pixel_length,
-        "centroid": centroid,
-    }
 
 
 def _validate_dpi_and_figsize(

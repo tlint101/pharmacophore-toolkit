@@ -2,7 +2,6 @@
 Script to draw pharmacophore
 """
 
-import os
 import io
 import math
 import py3Dmol
@@ -304,9 +303,9 @@ class Draw:
 
         d = create_cairo_drawer(400, 400)
         fpgen = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=nbits)
-        _, maxWeight = SimilarityMaps.GetSimilarityMapForFingerprintGenerator(refMol=refmol, probeMol=querymol,
-                                                                              fpg=fpgen, useCounts=(fpType == "count"),
-                                                                              draw2d=d, colorMap=cmap)
+        SimilarityMaps.GetSimilarityMapForFingerprintGenerator(refMol=refmol, probeMol=querymol,
+                                                               fpg=fpgen, useCounts=(fpType == "count"),
+                                                               draw2d=d, colorMap=cmap)
 
         # finish drawing
         d.FinishDrawing()
@@ -646,9 +645,3 @@ def _median_bond_length(mol: Chem.Mol):
         return 1.5
 
     return statistics.median(lengths)
-
-
-if __name__ == "__main__":
-    import doctest
-
-    doctest.testmod()

@@ -43,7 +43,6 @@ from pharmacophore.pli.io import (
 )
 from pharmacophore.pli.render_2d import (
     DEFAULT_PLI_FIGSIZE as _DEFAULT_PLI_FIGSIZE,
-    _prepare_2d_ligand,
     _validate_dpi_and_figsize,
 )
 from pharmacophore.pli.structures_2d import _draw_structures_diagram, _layout_poseview_scene
@@ -687,20 +686,6 @@ class PLI:
             **detect_kwargs,
         )
 
-    def _prepare_2d_ligand(
-        self,
-        canvas_size: tuple[int, int] = (900, 900),
-        padding: float = 0.28,
-        black_and_white: bool = False,
-    ) -> dict:
-        """Compute a 2D depiction of ``self.ligand_no_h`` on a padded Cairo canvas."""
-        return _prepare_2d_ligand(
-            self.ligand_no_h,
-            canvas_size=canvas_size,
-            padding=padding,
-            black_and_white=black_and_white,
-        )
-
     def draw(
         self,
         mol: Union[int, str] = 0,
@@ -860,7 +845,6 @@ class PLI:
         include_chain: bool = True,
         black_and_white: bool = False,
         records: Optional[list[dict]] = None,
-        render_scale: float = 1.0,
     ) -> dict:
         """Compute the 2D residue-circle scene layout for ``style='circles'``."""
         return _layout_circle_scene(
@@ -868,7 +852,6 @@ class PLI:
             include_chain=include_chain,
             black_and_white=black_and_white,
             records=records,
-            render_scale=render_scale,
         )
 
     def _layout_poseview_scene(

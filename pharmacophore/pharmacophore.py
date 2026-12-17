@@ -512,7 +512,6 @@ class Pharmacophore:
         return pharmacophore
 
 
-# Support function to fix bond order of molecule
 def _write_single_features_pml(
     feature_list: list,
     mol_prefix: str,
@@ -718,9 +717,3 @@ def _compute_match_centroid(mol, matched_pattern):
     # convert result to float
     center = center.tolist()
     return tuple(center)
-
-
-if __name__ == "__main__":
-    import doctest
-
-    doctest.testmod()

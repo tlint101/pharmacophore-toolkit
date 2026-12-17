@@ -491,7 +491,7 @@ def _classify_ligand_features(
     Identify donors, acceptors, halogen donors, metal centers/acceptors, ionizable groups, aromatic
     rings, and hydrophobic atoms on a ligand.
     """
-    donors: list[tuple[int, int, tuple[int, ...]]] = []
+    donors: list[tuple[int, int]] = []
     acceptors: list[tuple[int, int]] = []
     halogen_donors: list[tuple[int, int]] = []
     metal_atoms: list[int] = []
@@ -506,11 +506,10 @@ def _classify_ligand_features(
         chg = heavy_atom.GetFormalCharge()
 
         if anum in (7, 8, 16):
-            explicit_hs = tuple(
-                nbr.GetIdx() for nbr in full_atom.GetNeighbors() if nbr.GetAtomicNum() == 1
-            )
-            if explicit_hs or heavy_atom.GetTotalNumHs() > 0:
-                donors.append((heavy_idx, full_idx, explicit_hs))
+            if heavy_atom.GetTotalNumHs() > 0 or any(
+                nbr.GetAtomicNum() == 1 for nbr in full_atom.GetNeighbors()
+            ):
+                donors.append((heavy_idx, full_idx))
 
             if anum == 8 and chg <= 0:
                 acceptors.append((heavy_idx, full_idx))
@@ -641,7 +640,7 @@ def _scan_hbonds(
     hbond_pairs: set[tuple[tuple, int, int]] = set()
 
     if want_donor or want_clash:
-        for lig_h_idx, lig_f_idx, _ in ctx.lig_feats["donors"]:
+        for lig_h_idx, lig_f_idx in ctx.lig_feats["donors"]:
             d_atom = ctx.mol_full.GetAtomWithIdx(lig_f_idx)
             d_pos = np.array(ctx.lig_conf_full.GetAtomPosition(lig_f_idx), dtype=float)
             for res, res_key, p_idx, atom_name, is_bb, a_atom, a_pos in prot_acceptors:

@@ -319,13 +319,11 @@ def _index_receptor_residues(
                 "pdb_residue_name": raw_res_name,
                 "is_water": is_water,
                 "is_metal": is_metal,
-                "atom_indices": [],
                 "heavy_atom_indices": [],
             }
 
-        idx = atom.GetIdx()
-        residue_atoms[res_key]["atom_indices"].append(idx)
         if atom.GetAtomicNum() > 1:
+            idx = atom.GetIdx()
             residue_atoms[res_key]["heavy_atom_indices"].append(idx)
             kept_heavy_atom_indices.append(idx)
             kept_heavy_res_keys.append(res_key)
@@ -385,7 +383,6 @@ def _index_receptor_residues(
 
     return {
         "residue_atoms": residue_atoms,
-        "kept_heavy_atom_indices": kept_heavy_atom_indices,
         "kept_heavy_res_keys": kept_heavy_res_keys,
         "prot_heavy_coords": prot_positions[kept_heavy_atom_indices],
         "aromatic_rings": aromatic_rings,

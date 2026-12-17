@@ -95,21 +95,20 @@ def _build_residue_2d_template(
 
     contact_idx: Optional[int] = None
     anchor_heavy_idx: Optional[int] = None
-    stub_idx = 0
+    stub_idx: Optional[int] = None
     ring_indices: Optional[tuple[int, ...]] = None
     label_map: dict[int, str] = {}
     wedge_bond: Optional[tuple[int, int]] = None
     aux_contacts: dict[str, int] = {}
 
     if canon in WATER_RESIDUES:
-        smi, contact_idx, anchor_heavy_idx, stub_idx = (
-            ("[H]O[H]", 0, 1, 2) if is_prot_donor else ("O", 0, 0, 0)
+        smi, contact_idx, anchor_heavy_idx = (
+            ("[H]O[H]", 0, 1) if is_prot_donor else ("O", 0, 0)
         )
     elif canon in METAL_RESIDUES:
-        smi, contact_idx, anchor_heavy_idx, stub_idx = "[*]", 0, 0, 0
+        smi, contact_idx, anchor_heavy_idx = "[*]", 0, 0
         label_map = {0: res_label}
     elif is_backbone:
-        stub_idx = 4
         label_map = {0: "R", 4: res_label, 6: "R"}
         wedge_bond = (3, 4)
         if is_prot_donor:
@@ -121,6 +120,7 @@ def _build_residue_2d_template(
             aux_contacts = {"O": 2, "N": 5}
     elif is_arom:
         smi, ring_indices = _AROMATIC_2D_SPECS.get(canon, _AROMATIC_2D_SPECS["PHE"])
+        stub_idx = 0
         label_map = {0: res_label}
     else:
         donor_variant = is_prot_donor or (canon == "HIS" and interaction_type == "Ionic")
@@ -761,9 +761,7 @@ def _layout_poseview_scene(
         frag_specs.append(
             {
                 "records": recs_sorted,
-                "primary": primary,
                 "tpl": tpl,
-                "lig_idxs": lig_idxs,
                 "primary_xy": primary_xy,
                 "anchor_xy": anchor_xy,
                 "theta_init": best_theta,
@@ -771,9 +769,6 @@ def _layout_poseview_scene(
                 "theta": best_theta,
                 "d_0": d_0,
                 "d": d_0,
-                "lig_is_ring": lig_is_ring,
-                "lig_is_donor": lig_is_donor,
-                "is_arom_group": is_arom_group,
             }
         )
 

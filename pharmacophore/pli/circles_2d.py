@@ -212,7 +212,7 @@ def _relax_2d_circles(
             math.cos(theta_i - spec_i["theta_pref"]),
         )
         dd = (d_i - spec_i["d_0"]) * inv_scale
-        energy = (0.24 if spec_i["has_connector"] else 0.14) * (dtheta * dtheta) + 0.14 * (dd * dd)
+        energy = 0.24 * (dtheta * dtheta) + 0.14 * (dd * dd)
 
         if len(lig_pts_arr):
             d_atom = float(math.sqrt(float(np.sum((lig_pts_arr - c_i) ** 2, axis=1).min())))
@@ -375,9 +375,9 @@ def _relax_2d_circles(
                 cur_th = spec["theta"]
                 cur_d = spec["d"]
                 cur_c = centers_arr[k].copy()
-                min_d = (1.95 if spec["has_connector"] else 1.35) * l_bond
+                min_d = 1.95 * l_bond
                 max_d = spec["d_0"] + 2.8 * l_bond
-                max_ang = math.radians(95.0 if spec["has_connector"] else 150.0)
+                max_ang = math.radians(95.0)
                 cur_dev = abs(
                     math.atan2(
                         math.sin(cur_th - spec["theta_pref"]),
@@ -558,18 +558,9 @@ def _build_circle_legend_handles(
 
 def _draw_circle_legend(
     ax,
-    present_res_props: list[str],
-    present_conn_specs: list[tuple[str, str]],
-    res_palette: dict,
-    conn_palette: dict,
+    handles: list[Line2D],
 ) -> None:
     """Render a compact upper-right vertical legend matching ``style='structures'`` for ``PLI.draw(style='circles')``."""
-    handles = _build_circle_legend_handles(
-        present_res_props=present_res_props,
-        present_conn_specs=present_conn_specs,
-        res_palette=res_palette,
-        conn_palette=conn_palette,
-    )
     if handles:
         leg = ax.legend(
             handles=handles,
@@ -589,7 +580,6 @@ def _layout_circle_scene(
     include_chain: bool = True,
     black_and_white: bool = False,
     records: Optional[list[dict]] = None,
-    render_scale: float = 1.0,
 ) -> dict:
     """
     Render the heavy-atom ligand on a transparent Cairo canvas, deduplicate interacting residues to
@@ -630,7 +620,7 @@ def _layout_circle_scene(
         (lig_w, lig_h),
         padding=lig_pad,
         bond_line_width=2.1,
-        render_scale=render_scale,
+        render_scale=1.0,
         transparent_bg=True,
         black_and_white=black_and_white,
     )
@@ -693,18 +683,15 @@ def _layout_circle_scene(
         max_line = max((len(line) for line in label_text.split("\n")), default=3)
         if is_water or is_metal:
             r_badge = 0.41 * bond_px
-            font_sz = 7.4
         else:
             r_badge = max(0.55, 0.50 + 0.025 * max(0, max_line - 4)) * bond_px
-            font_sz = 7.5 if max_line <= 5 else 7.0
 
-        directed_recs = recs
-        target_pts = [
+        conn_targets = [
             np.mean([atom_pixels[i] for i in r["ligand_atom_indices"]], axis=0)
-            for r in directed_recs
+            for r in recs
         ]
-        anchor_px = np.mean(target_pts, axis=0)
-        anchor_atom_set = {i for r in directed_recs for i in r["ligand_atom_indices"]}
+        anchor_px = np.mean(conn_targets, axis=0)
+        anchor_atom_set = {i for r in recs for i in r["ligand_atom_indices"]}
 
         # Local outward normal using ligand atoms within 3.0 * bond_px
         other_idxs = [i for i in range(n_lig) if i not in anchor_atom_set]
@@ -734,53 +721,35 @@ def _layout_circle_scene(
             v_out = v_local
         theta_0 = float(np.arctan2(v_out[1], v_out[0]))
 
-        is_arom_only = bool(directed_recs) and all(
+        is_arom_only = all(
             r["interaction_type"] in ("Pi_Stacking", "Cation_Pi") and len(r["ligand_atom_indices"]) > 1
-            for r in directed_recs
+            for r in recs
         )
-        if len(directed_recs) >= 2:
+        if len(recs) >= 2:
             d_0 = 2.75 * bond_px
         elif is_arom_only:
             d_0 = 2.65 * bond_px
         else:
             d_0 = 2.45 * bond_px
 
-        conn_targets = [
-            np.mean([atom_pixels[i] for i in r["ligand_atom_indices"]], axis=0)
-            for r in directed_recs
-        ]
-
         raw_specs.append(
             {
                 "ukey": ukey,
-                "records": recs,
-                "directed_recs": directed_recs,
+                "directed_recs": recs,
                 "conn_targets": conn_targets,
                 "property_group": prop_group,
                 "label": label_text,
                 "radius": r_badge,
-                "fontsize": font_sz,
                 "anchor_px": anchor_px,
-                "anchor_atoms": anchor_atom_set,
                 "theta_pref": theta_0,
-                "theta_init": theta_0,
                 "theta": theta_0,
                 "d_0": d_0,
                 "d": d_0,
-                "has_connector": True,
             }
         )
 
-    # Initialize connected circles first, then standalone hydrophobic circles, via 72-angle sweep
-    raw_specs.sort(
-        key=lambda s: (
-            0 if s["has_connector"] else 1,
-            s["ukey"][0],
-            s["ukey"][1],
-            s["ukey"][2],
-            s["ukey"][3],
-        )
-    )
+    # Order connected residue circles deterministically before 72-angle sweep initialization
+    raw_specs.sort(key=lambda s: s["ukey"])
 
     thetas_72 = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
     placed_centers: list[tuple[np.ndarray, float]] = []
@@ -811,20 +780,19 @@ def _layout_circle_scene(
             if d_lig < req_lig:
                 score -= 25.0 * ((req_lig - d_lig) ** 2) / max(bond_px, 1.0)
 
-            if spec["conn_targets"]:
-                for l_pt in spec["conn_targets"]:
-                    seg_a = l_pt + 0.18 * (c_cand - l_pt)
-                    seg_b = c_cand
-                    for b0, b1 in lig_bond_segs:
-                        if _segments_intersect_2d(seg_a, seg_b, b0, b1):
-                            score -= 180.0
-                    for ps0, ps1 in placed_segs:
-                        sa = l_pt + 0.08 * (c_cand - l_pt)
-                        sb = l_pt + 0.92 * (c_cand - l_pt)
-                        pa = ps0 + 0.08 * (ps1 - ps0)
-                        pb = ps0 + 0.92 * (ps1 - ps0)
-                        if _segments_intersect_2d(sa, sb, pa, pb):
-                            score -= 200.0
+            for l_pt in spec["conn_targets"]:
+                seg_a = l_pt + 0.18 * (c_cand - l_pt)
+                seg_b = c_cand
+                for b0, b1 in lig_bond_segs:
+                    if _segments_intersect_2d(seg_a, seg_b, b0, b1):
+                        score -= 180.0
+                for ps0, ps1 in placed_segs:
+                    sa = l_pt + 0.08 * (c_cand - l_pt)
+                    sb = l_pt + 0.92 * (c_cand - l_pt)
+                    pa = ps0 + 0.08 * (ps1 - ps0)
+                    pb = ps0 + 0.92 * (ps1 - ps0)
+                    if _segments_intersect_2d(sa, sb, pa, pb):
+                        score -= 200.0
 
             if placed_centers:
                 min_margin = min(
@@ -847,7 +815,6 @@ def _layout_circle_scene(
                 best_score = score
                 best_th = float(th)
 
-        spec["theta_init"] = best_th
         spec["theta"] = best_th
         c_init = anchor_px + d_0 * np.array([math.cos(best_th), math.sin(best_th)], dtype=float)
         placed_centers.append((c_init, r_b))
@@ -872,7 +839,6 @@ def _layout_circle_scene(
                 "center": (cx, cy),
                 "radius": spec["radius"],
                 "label": spec["label"],
-                "fontsize": spec["fontsize"],
                 "property_group": spec["property_group"],
             }
         )
@@ -1249,7 +1215,7 @@ def _draw_circle_diagram(
 
     ring_dots_drawn: set[tuple[tuple[int, ...], tuple[float, float, float]]] = set()
 
-    for pkey, grp in pair_groups.items():
+    for grp in pair_groups.values():
         k = len(grp)
         step_lat = (0.20 if k == 2 else 0.14) * bond_px
         for idx_in_grp, conn in enumerate(grp):
@@ -1363,13 +1329,7 @@ def _draw_circle_diagram(
     ax.axis("off")
 
     if legend_handles:
-        _draw_circle_legend(
-            ax=ax,
-            present_res_props=present_res_props,
-            present_conn_specs=present_conn_specs,
-            res_palette=res_palette,
-            conn_palette=conn_palette,
-        )
+        _draw_circle_legend(ax=ax, handles=legend_handles)
 
     return _finalize_matplotlib_figure(
         fig, savefig=savefig, dpi=dpi, show=show, tight_bbox=False

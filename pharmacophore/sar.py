@@ -1463,7 +1463,6 @@ def _render_cliff_wheel_from_sali(
     cmap = palette["cmap"]
     norm = palette["norm"]
 
-    metric = potency_metric
     data_w, data_h = 3.68, 3.64  # xlim [-1.84, 1.84], ylim [-1.90, 1.74]
     ax_w_in = 0.79 * float(figsize[0])
     ax_h_in = 0.88 * float(figsize[1])
@@ -1490,10 +1489,10 @@ def _render_cliff_wheel_from_sali(
             )
             ax.add_artist(focus_box)
 
-            if metric == "%":
+            if potency_metric == "%":
                 focus_sub = f"{focus_act:.4g}%"
             else:
-                focus_sub = f"{_format_potency_label(metric, bold=True)} = {focus_act:.2f}"
+                focus_sub = f"{_format_potency_label(potency_metric, bold=True)} = {focus_act:.2f}"
             ax.text(
                 0.0,
                 -0.31,
@@ -1606,10 +1605,10 @@ def _render_cliff_wheel_from_sali(
                     color="#0F172A",
                 )
 
-            if metric == "%":
+            if potency_metric == "%":
                 delta_desc = "Change in % Activity"
             else:
-                delta_desc = f"Change in {_format_potency_label(metric, bold=False)}"
+                delta_desc = f"Change in {_format_potency_label(potency_metric, bold=False)}"
             ax.text(
                 0.0,
                 -1.78,
@@ -1761,9 +1760,3 @@ def _calculate_fingerprint(mol, fp_type='morgan', radius=2, fpSize=1024):
     :return: ExplicitBitVect
     """
     return _make_fingerprint_fn(fp_type=fp_type, radius=radius, fpSize=fpSize)(mol)
-
-
-if __name__ == "__main__":
-    import doctest
-
-    doctest.testmod()
