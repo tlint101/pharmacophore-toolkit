@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import py3Dmol
 from rdkit import Chem, DataStructs
-from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors
+from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors, rdMolTransforms
 
 from pharmacophore.constants import (
     FIELD_COLORS,
@@ -60,6 +60,125 @@ _CLIFF_PLI_CONTACT_INTERACTIONS = (
 )
 
 _MAX_GRID_VOXELS = 2_000_000
+_HYDRO_SCALE_FLOOR = 0.15
+_STERIC_SCALE_FLOOR = 0.20
+
+
+def _validate_finite_float(
+    val,
+    name: str,
+    *,
+    gt: Optional[float] = None,
+    ge: Optional[float] = None,
+    le: Optional[float] = None,
+) -> float:
+    """Validate a finite numeric scalar (rejecting booleans) with optional bounds."""
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite number, not bool (got {val!r}).")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {val!r}.") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be a finite number, got {val!r}.")
+    if gt is not None and not (out > gt):
+        raise ValueError(f"{name} must be > {gt}, got {val!r}.")
+    if ge is not None and not (out >= ge):
+        raise ValueError(f"{name} must be >= {ge}, got {val!r}.")
+    if le is not None and not (out <= le):
+        raise ValueError(f"{name} must be <= {le}, got {val!r}.")
+    return out
+
+
+def _validate_window(window) -> tuple[int, int]:
+    """Validate a ``(width, height)`` 3D viewer window tuple of two positive integers."""
+    if not isinstance(window, (tuple, list)) or len(window) != 2:
+        raise ValueError(f"window must be a 2-tuple of positive integers, got {window!r}.")
+    dims: list[int] = []
+    for dim in window:
+        if isinstance(dim, (bool, np.bool_)) or not isinstance(dim, (int, np.integer)) or int(dim) <= 0:
+            raise ValueError(f"window dimensions must be positive integers, got {window!r}.")
+        dims.append(int(dim))
+    return dims[0], dims[1]
+
+
+def _grid_axes(
+    origin: np.ndarray,
+    shape: tuple[int, int, int],
+    spacing: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(xs, ys, zs)`` 1D coordinate arrays for a regular 3D voxel grid."""
+    nx, ny, nz = shape
+    return (
+        origin[0] + np.arange(nx, dtype=np.float64) * spacing,
+        origin[1] + np.arange(ny, dtype=np.float64) * spacing,
+        origin[2] + np.arange(nz, dtype=np.float64) * spacing,
+    )
+
+
+def _grid_yz_plane(ys: np.ndarray, zs: np.ndarray) -> np.ndarray:
+    """Return flattened ``(ny * nz, 2)`` ``(y, z)`` coordinates for x-slice grid evaluation."""
+    yy, zz = np.meshgrid(ys, zs, indexing="ij")
+    return np.column_stack([yy.ravel(), zz.ravel()])
+
+
+def _sigmoid_vdw_occupancy(
+    dists: np.ndarray,
+    radii: np.ndarray,
+    steepness: float,
+) -> np.ndarray:
+    """Combine per-atom smooth sigmoid vdW occupancies into a union occupancy in ``[0, 1]``."""
+    occ_atom = 1.0 / (1.0 + np.exp(np.clip(steepness * (dists - radii[None, :]), -40.0, 40.0)))
+    return 1.0 - np.prod(1.0 - occ_atom, axis=1)
+
+
+def _symmetric_chamfer_distance(pts_a: np.ndarray, pts_b: np.ndarray) -> float:
+    """Compute symmetric mean nearest-neighbor (Chamfer) distance between two 3D point sets."""
+    diff = pts_a[:, None, :] - pts_b[None, :, :]
+    d = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
+    return 0.5 * (float(d.min(axis=1).mean()) + float(d.min(axis=0).mean()))
+
+
+def _pairwise_disparity_weights(
+    activities: np.ndarray,
+    sim_comb: np.ndarray,
+    eps: float,
+) -> np.ndarray:
+    """Precompute symmetric ``(n, n)`` pairwise disparity weights ``w[i, j] >= 0``."""
+    n = len(activities)
+    w_mat = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1, n):
+            delta = abs(float(activities[i] - activities[j]))
+            if delta <= 1e-12:
+                continue
+            w = delta / (1.0 - float(sim_comb[i, j]) + eps)
+            w_mat[i, j] = w
+            w_mat[j, i] = w
+    return w_mat
+
+
+def _normalize_cliff_layers(
+    net_e: np.ndarray,
+    net_h: np.ndarray,
+    net_s: np.ndarray,
+    scale_e: float,
+    scale_h: float,
+    scale_s: float,
+) -> dict[str, np.ndarray]:
+    """Normalize signed net electrostatic/hydrophobic/shape grids into the 4 cliff field layers."""
+    elec_pos = np.clip(np.maximum(net_e, 0.0) / scale_e, 0.0, 1.0)
+    elec_neg = np.clip(np.maximum(-net_e, 0.0) / scale_e, 0.0, 1.0)
+    hf_norm = np.clip(np.maximum(net_h, 0.0) / scale_h, 0.0, 1.0)
+    su_norm = np.clip(np.maximum(-net_s, 0.0) / scale_s, 0.0, 1.0)
+    hydro_fav = np.where(hf_norm >= su_norm, hf_norm, 0.0)
+    steric_unfav = np.where(su_norm > hf_norm, su_norm, 0.0)
+    return {
+        "ElecPos": elec_pos,
+        "ElecNeg": elec_neg,
+        "HydroFav": hydro_fav,
+        "StericUnfav": steric_unfav,
+    }
 
 
 def _normalize_color_overrides(color: Optional[dict]) -> tuple[dict[str, tuple[float, float, float]], dict[str, str]]:
@@ -128,10 +247,8 @@ def _build_shared_grid(
     padding: float = 3.5,
 ) -> tuple[np.ndarray, tuple[int, int, int], float]:
     """Compute a shared 3D bounding-box grid covering all molecules plus padding."""
-    if spacing <= 0:
-        raise ValueError(f"spacing must be positive, got {spacing}.")
-    if padding < 0:
-        raise ValueError(f"padding must be non-negative, got {padding}.")
+    spacing_val = _validate_finite_float(spacing, "spacing", gt=0.0)
+    padding_val = _validate_finite_float(padding, "padding", ge=0.0)
 
     all_coords = []
     for mol in mols:
@@ -143,17 +260,17 @@ def _build_shared_grid(
         raise ValueError("Cannot construct 3D field grid: molecules contain no atomic coordinates.")
 
     stacked = np.vstack(all_coords)
-    mins = stacked.min(axis=0) - float(padding)
-    maxs = stacked.max(axis=0) + float(padding)
-    shape = tuple(int(math.ceil((maxs[k] - mins[k]) / float(spacing))) + 1 for k in range(3))
+    mins = stacked.min(axis=0) - padding_val
+    maxs = stacked.max(axis=0) + padding_val
+    shape = tuple(int(math.ceil((maxs[k] - mins[k]) / spacing_val)) + 1 for k in range(3))
     n_voxels = shape[0] * shape[1] * shape[2]
     if n_voxels > _MAX_GRID_VOXELS:
         raise ValueError(
-            f"Shared 3D field grid has {n_voxels:,} voxels (shape={shape}, spacing={spacing} Å), "
+            f"Shared 3D field grid has {n_voxels:,} voxels (shape={shape}, spacing={spacing_val} Å), "
             f"exceeding the safety limit ({_MAX_GRID_VOXELS:,}). Ensure all molecules are aligned in "
             "the same coordinate frame (or pass align='o3a' / align='mcs') or increase spacing."
         )
-    return mins, shape, float(spacing)
+    return mins, shape, spacing_val
 
 
 def _ensure_complete_hs(mol: Chem.Mol) -> Chem.Mol:
@@ -305,12 +422,9 @@ def _compute_molecule_fields(
     _, pos_all, charges, rvdw_all, pos_heavy, _, lip_weights = _compute_charges_and_lipophilicity(
         mol, charge_method=charge_method
     )
-    nx, ny, nz = shape
-    xs = origin[0] + np.arange(nx, dtype=np.float64) * spacing
-    ys = origin[1] + np.arange(ny, dtype=np.float64) * spacing
-    zs = origin[2] + np.arange(nz, dtype=np.float64) * spacing
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz_flat = np.column_stack([yy.ravel(), zz.ravel()])  # (ny*nz, 2)
+    _, ny, nz = shape
+    xs, ys, zs = _grid_axes(origin, shape, spacing)
+    yz_flat = _grid_yz_plane(ys, zs)  # (ny*nz, 2)
 
     elec_grid = np.zeros(shape, dtype=np.float64)
     hydro_grid = np.zeros(shape, dtype=np.float64)
@@ -326,10 +440,10 @@ def _compute_molecule_fields(
     inv_2sig_taper2 = 1.0 / (2.0 * (0.85 ** 2))
     coulomb_scale = 332.0637 / 4.0  # distance-screened kcal/mol/e scale
 
+    pts = np.empty((yz_flat.shape[0], 3), dtype=np.float64)
+    pts[:, 1:] = yz_flat
     for ix, xval in enumerate(xs):
-        pts = np.empty((yz_flat.shape[0], 3), dtype=np.float64)
         pts[:, 0] = xval
-        pts[:, 1:] = yz_flat
 
         # All-atom distances: (M, N_all)
         diff_all = pts[:, None, :] - pos_all[None, :, :]
@@ -337,13 +451,10 @@ def _compute_molecule_fields(
         d_all = np.sqrt(d2_all)
 
         # Smooth vdW shape occupancy in [0, 1]
-        occ_atom = 1.0 / (1.0 + np.exp(np.clip(4.0 * (d_all - rvdw_all[None, :]), -40.0, 40.0)))
-        s_slice = 1.0 - np.prod(1.0 - occ_atom, axis=1)
-        shape_grid[ix] = s_slice.reshape(ny, nz)
+        shape_grid[ix] = _sigmoid_vdw_occupancy(d_all, rvdw_all, 4.0).reshape(ny, nz)
 
         # Exterior interaction-shell mask for electrostatics (cupped crescents outside vdW surface)
-        core_atom = 1.0 / (1.0 + np.exp(np.clip(5.5 * (d_all - inner_elec_radii[None, :]), -40.0, 40.0)))
-        s_core = 1.0 - np.prod(1.0 - core_atom, axis=1)
+        s_core = _sigmoid_vdw_occupancy(d_all, inner_elec_radii, 5.5)
         d_min = d_all.min(axis=1)
         outer_taper = np.exp(-np.maximum(d_min - 2.3, 0.0) ** 2 * inv_2sig_taper2)
         shell_mask = (1.0 - s_core) * outer_taper
@@ -390,26 +501,22 @@ def _compute_protein_occupancy_grid(
     if len(p_coords) == 0:
         return np.zeros(shape, dtype=np.float64)
 
-    xs = origin[0] + np.arange(nx, dtype=np.float64) * spacing
-    ys = origin[1] + np.arange(ny, dtype=np.float64) * spacing
-    zs = origin[2] + np.arange(nz, dtype=np.float64) * spacing
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz_flat = np.column_stack([yy.ravel(), zz.ravel()])
+    xs, ys, zs = _grid_axes(origin, shape, spacing)
+    yz_flat = _grid_yz_plane(ys, zs)
 
     occ_grid = np.zeros(shape, dtype=np.float64)
+    pts = np.empty((yz_flat.shape[0], 3), dtype=np.float64)
+    pts[:, 1:] = yz_flat
     for ix, xval in enumerate(xs):
         near_x = np.abs(p_coords[:, 0] - xval) <= 4.0
         if not np.any(near_x):
             continue
         sub_c = p_coords[near_x]
         sub_r = p_radii[near_x]
-        pts = np.empty((yz_flat.shape[0], 3), dtype=np.float64)
         pts[:, 0] = xval
-        pts[:, 1:] = yz_flat
         diff = pts[:, None, :] - sub_c[None, :, :]
         d = np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
-        occ_atom = 1.0 / (1.0 + np.exp(np.clip(5.0 * (d - sub_r[None, :]), -40.0, 40.0)))
-        occ_grid[ix] = (1.0 - np.prod(1.0 - occ_atom, axis=1)).reshape(ny, nz)
+        occ_grid[ix] = _sigmoid_vdw_occupancy(d, sub_r, 5.0).reshape(ny, nz)
     return occ_grid
 
 
@@ -423,6 +530,7 @@ def grid_to_opendx(
     Serialize a 3D NumPy grid ``(nx, ny, nz)`` into standard OpenDX (``.dx``) text format.
 
     OpenDX iterates ``x`` outermost, ``y`` middle, and ``z`` innermost (matching C-order flatten).
+
     :param grid: np.ndarray
         3D scalar grid of shape ``(nx, ny, nz)``.
     :param origin: np.ndarray
@@ -463,6 +571,7 @@ def grid_to_opendx(
 def encode_grid_compact(grid: np.ndarray) -> dict[str, Union[list[int], float, str]]:
     """
     Encode a 3D NumPy grid using 16-bit uniform quantization, zlib compression, and base64.
+
     :param grid: np.ndarray
         3D scalar grid of shape ``(nx, ny, nz)``.
     :return: dict
@@ -551,7 +660,7 @@ def _align_3d_series(
         no_h_mols.append(stripped)
         h2f_maps.append(h2f)
 
-    mcs_res = rdFMCS.FindMCS(no_h_mols)
+    mcs_res = rdFMCS.FindMCS(no_h_mols, ringMatchesRingOnly=True, completeRingsOnly=True)
     if mcs_res.numAtoms < 3:
         warnings.warn(
             f"MCS has only {mcs_res.numAtoms} atoms; falling back to O3A 3D alignment.",
@@ -565,18 +674,52 @@ def _align_3d_series(
     if not ref_match_no_h:
         return _align_3d_series(mols, method="o3a", ref_idx=ref_idx)
     ref_match = [h2f_maps[ref_idx][idx] for idx in ref_match_no_h]
+    ref_heavy_indices = list(h2f_maps[ref_idx].values())
+    ref_heavy_pts = np.asarray(ref_mol.GetConformer().GetPositions(), dtype=np.float64)[ref_heavy_indices]
 
     for i, mol in enumerate(aligned):
         if i == ref_idx:
             continue
-        match_no_h = no_h_mols[i].GetSubstructMatch(mcs_smarts)
-        if len(match_no_h) == len(ref_match) and len(match_no_h) >= 3:
-            prb_match = [h2f_maps[i][idx] for idx in match_no_h]
-            atom_map = list(zip(prb_match, ref_match))
-            rdMolAlign.AlignMol(mol, ref_mol, atomMap=atom_map)
-        else:
+        matches_no_h = no_h_mols[i].GetSubstructMatches(mcs_smarts, uniquify=False, maxMatches=256)
+        valid_matches = [m for m in matches_no_h if len(m) == len(ref_match) and len(m) >= 3]
+        if not valid_matches:
             o3a = rdMolAlign.GetCrippenO3A(mol, ref_mol)
             o3a.Align()
+            continue
+
+        candidates: list[tuple[float, np.ndarray]] = []
+        for match_no_h in valid_matches:
+            prb_match = [h2f_maps[i][idx] for idx in match_no_h]
+            atom_map = list(zip(prb_match, ref_match))
+            try:
+                rmsd, mat = rdMolAlign.GetAlignmentTransform(mol, ref_mol, atomMap=atom_map)
+                candidates.append((float(rmsd), np.asarray(mat, dtype=np.float64)))
+            except RuntimeError:
+                continue
+
+        if not candidates:
+            o3a = rdMolAlign.GetCrippenO3A(mol, ref_mol)
+            o3a.Align()
+            continue
+
+        min_rmsd = min(r for r, _ in candidates)
+        near_optimal = [(r, m) for r, m in candidates if r <= min_rmsd + 0.05]
+        if len(near_optimal) == 1:
+            best_mat = near_optimal[0][1]
+        else:
+            prb_heavy_indices = list(h2f_maps[i].values())
+            prb_heavy_pts = np.asarray(mol.GetConformer().GetPositions(), dtype=np.float64)[prb_heavy_indices]
+            best_score = (float("inf"), float("inf"))
+            best_mat = near_optimal[0][1]
+            for rmsd, mat in near_optimal:
+                transformed = prb_heavy_pts @ mat[:3, :3].T + mat[:3, 3]
+                chamfer = _symmetric_chamfer_distance(transformed, ref_heavy_pts)
+                score = (chamfer, rmsd)
+                if score < best_score:
+                    best_score = score
+                    best_mat = mat
+
+        rdMolTransforms.TransformConformer(mol.GetConformer(), best_mat)
     return aligned
 
 
@@ -781,6 +924,7 @@ class Cliffs:
     ):
         """
         Initialize a 3D volumetric :class:`Cliffs` analyzer.
+
         :param data: pd.DataFrame
             DataFrame containing compound identifiers, SMILES strings, and activity measurements.
         :param mols: Union[str, os.PathLike, list[Chem.Mol], tuple[Chem.Mol, ...]]
@@ -809,19 +953,19 @@ class Cliffs:
         :param type: str
             Notebook viewer backend: ``'jupyter'`` (default) or ``'marimo'``.
         """
-        if type.lower() not in ("jupyter", "marimo"):
+        if not isinstance(type, str) or type.strip().lower() not in ("jupyter", "marimo"):
             raise ValueError("Only 'jupyter' or 'marimo' accepted for type!")
         if not isinstance(data, pd.DataFrame) or len(data) < 2:
             raise ValueError("data must be a pandas DataFrame with at least 2 compounds.")
         if act_col not in data.columns:
             raise KeyError(f"Activity column {act_col!r} not found in data.")
 
-        self.type = type.lower()
+        self.type = type.strip().lower()
         self.smi_col = smi_col
         self.act_col = act_col
         self.units = units
-        self.spacing = float(spacing)
-        self.padding = float(padding)
+        self.spacing = _validate_finite_float(spacing, "spacing", gt=0.0)
+        self.padding = _validate_finite_float(padding, "padding", ge=0.0)
         self.protein_path = os.fspath(protein_path) if protein_path is not None else None
 
         df = data.copy().reset_index(drop=True)
@@ -910,6 +1054,7 @@ class Cliffs:
         self._protein_occ_grid: Optional[np.ndarray] = None
         self._sim_cache: dict[tuple, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._fields_cache: dict[tuple, dict[str, np.ndarray]] = {}
+        self._base_fields_cache: dict[bool, dict[str, np.ndarray]] = {}
         self._pli_contact_cache: dict[float, pd.DataFrame] = {}
 
     def _resolve_mol_index(self, mol: Union[int, str]) -> int:
@@ -967,16 +1112,18 @@ class Cliffs:
         radius: int = 2,
         shape_weight: float = 0.5,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not isinstance(similarity, str):
+            raise ValueError(f"Invalid similarity={similarity!r}. Expected '2d', '3d', or 'hybrid'.")
         sim_mode = similarity.strip().lower()
         if sim_mode not in ("2d", "3d", "hybrid"):
             raise ValueError(f"Invalid similarity={similarity!r}. Expected '2d', '3d', or 'hybrid'.")
-        if not (0.0 <= float(shape_weight) <= 1.0):
-            raise ValueError(f"shape_weight must lie in [0, 1], got {shape_weight}.")
+        w_val = _validate_finite_float(shape_weight, "shape_weight", ge=0.0, le=1.0)
 
         if sim_mode == "3d":
-            key = (sim_mode, None, None, None, round(float(shape_weight), 4))
+            key = (sim_mode, None, None, None, w_val)
         else:
-            key = (sim_mode, fp_type.lower(), int(bits), int(radius), round(float(shape_weight), 4))
+            fp_key = fp_type.strip().lower() if isinstance(fp_type, str) else fp_type
+            key = (sim_mode, fp_key, int(bits), int(radius), w_val)
         if key in self._sim_cache:
             return self._sim_cache[key]
 
@@ -1002,8 +1149,7 @@ class Cliffs:
         elif sim_mode == "3d":
             sim_comb = sim_3d
         else:
-            w = float(shape_weight)
-            sim_comb = (1.0 - w) * sim_2d + w * sim_3d
+            sim_comb = (1.0 - w_val) * sim_2d + w_val * sim_3d
 
         self._sim_cache[key] = (sim_2d, sim_3d, sim_comb)
         return sim_2d, sim_3d, sim_comb
@@ -1019,6 +1165,7 @@ class Cliffs:
     ) -> pd.DataFrame:
         """
         Compute pairwise structure-activity disparity (activity-cliff) metrics across the series of molecules.
+
         :param similarity: str
             Similarity metric: ``'hybrid'`` (default, 2D + 3D shape Tanimoto), ``'2d'``, or ``'3d'``.
         :param fp_type: str
@@ -1034,6 +1181,7 @@ class Cliffs:
         :return: pd.DataFrame
             Pairwise table sorted by descending ``disparity`` with ``mol_1`` always >= ``mol_2`` potency.
         """
+        eps_val = _validate_finite_float(eps, "eps", gt=0.0)
         sim_2d, sim_3d, sim_comb = self._get_similarity_matrices(
             similarity=similarity,
             fp_type=fp_type,
@@ -1057,7 +1205,7 @@ class Cliffs:
                     hi, lo = j, i
                 delta = float(self._activities[hi] - self._activities[lo])
                 s_val = float(sim_comb[hi, lo])
-                disp = delta / (1.0 - s_val + float(eps))
+                disp = delta / (1.0 - s_val + eps_val)
                 rows.append(
                     {
                         "mol_1": self.mol_names[hi],
@@ -1079,6 +1227,185 @@ class Cliffs:
             df_disp = df_disp.sort_values("disparity", ascending=False).reset_index(drop=True)
         return df_disp
 
+    def _pocket_attenuation(self, clip_to_pocket: bool) -> Optional[np.ndarray]:
+        """Return receptor-cavity attenuation grid when pocket clipping is active, else ``None``."""
+        if clip_to_pocket and self.protein_path is not None and self._protein_occ_grid is not None:
+            return 1.0 - 0.85 * self._protein_occ_grid
+        return None
+
+    def _get_base_fields(self, clip_to_pocket: bool) -> dict[str, np.ndarray]:
+        """Compute and cache ``Active*`` and ``Explored*`` grids keyed only by ``clip_to_pocket``."""
+        clip_flag = bool(clip_to_pocket)
+        if clip_flag in self._base_fields_cache:
+            return self._base_fields_cache[clip_flag]
+
+        self._ensure_mol_fields()
+        n = len(self.mols)
+        shape = self.grid_shape
+        e_list = [f["electrostatic"] for f in self._mol_fields]
+        h_list = [f["hydrophobic"] for f in self._mol_fields]
+        s_list = [f["shape"] for f in self._mol_fields]
+        pocket_att = self._pocket_attenuation(clip_flag)
+
+        # Active Fields (potency-weighted average emphasizing most active compounds)
+        a_min = float(self._activities.min())
+        a_max = float(self._activities.max())
+        a_span = a_max - a_min
+        if a_span > 1e-9:
+            a_norm = (self._activities - a_min) / a_span
+            act_weights = np.exp(3.0 * (a_norm - 1.0))
+        else:
+            act_weights = np.ones(n, dtype=np.float64)
+        act_weights /= act_weights.sum()
+
+        avg_e = np.zeros(shape, dtype=np.float64)
+        avg_h = np.zeros(shape, dtype=np.float64)
+        for idx, wt in enumerate(act_weights):
+            avg_e += wt * e_list[idx]
+            avg_h += wt * h_list[idx]
+        if pocket_att is not None:
+            avg_e = avg_e * pocket_att
+
+        scale_ae = max(float(np.abs(avg_e).max()), 1e-8)
+        scale_ah = max(float(avg_h.max()), 1e-8)
+        active_pos = np.clip(np.maximum(avg_e, 0.0) / scale_ae, 0.0, 1.0)
+        active_neg = np.clip(np.maximum(-avg_e, 0.0) / scale_ae, 0.0, 1.0)
+        active_hyd = np.clip(avg_h / scale_ah, 0.0, 1.0)
+
+        # Regions Explored (activity-independent envelopes across the entire series)
+        exp_shape = np.max(np.stack(s_list, axis=0), axis=0)
+        exp_hyd_raw = np.max(np.stack(h_list, axis=0), axis=0)
+        exp_pos_raw = np.max(np.stack([np.maximum(e, 0.0) for e in e_list], axis=0), axis=0)
+        exp_neg_raw = np.max(np.stack([np.maximum(-e, 0.0) for e in e_list], axis=0), axis=0)
+        if pocket_att is not None:
+            exp_pos_raw = exp_pos_raw * pocket_att
+            exp_neg_raw = exp_neg_raw * pocket_att
+
+        exp_hyd = np.clip(exp_hyd_raw / max(float(exp_hyd_raw.max()), 1e-8), 0.0, 1.0)
+        exp_e_scale = max(float(exp_pos_raw.max()), float(exp_neg_raw.max()), 1e-8)
+        exp_pos = np.clip(exp_pos_raw / exp_e_scale, 0.0, 1.0)
+        exp_neg = np.clip(exp_neg_raw / exp_e_scale, 0.0, 1.0)
+
+        base = {
+            "ActivePos": active_pos,
+            "ActiveNeg": active_neg,
+            "ActiveHydrophobic": active_hyd,
+            "ExploredShape": np.clip(exp_shape, 0.0, 1.0),
+            "ExploredHydrophobic": exp_hyd,
+            "ExploredPos": exp_pos,
+            "ExploredNeg": exp_neg,
+        }
+        self._base_fields_cache[clip_flag] = base
+        return base
+
+    def _compute_consensus_cliff_fields(
+        self,
+        w_mat: np.ndarray,
+        pocket_att: Optional[np.ndarray],
+    ) -> dict[str, np.ndarray]:
+        """Compute global consensus cliff layers in exact ``O(N * V)`` linear-combination form."""
+        n = len(self.mols)
+        shape = self.grid_shape
+        e_list = [f["electrostatic"] for f in self._mol_fields]
+        h_list = [f["hydrophobic"] for f in self._mol_fields]
+        s_list = [f["shape"] for f in self._mol_fields]
+
+        # Collapse sum_{i<j} w_ij * (F_hi - F_lo) = sum_k c_k * F_k
+        c = np.zeros(n, dtype=np.float64)
+        total_w = 0.0
+        for i in range(n):
+            for j in range(i + 1, n):
+                w = w_mat[i, j]
+                if w <= 0.0:
+                    continue
+                if self._activities[i] >= self._activities[j]:
+                    c[i] += w
+                    c[j] -= w
+                else:
+                    c[j] += w
+                    c[i] -= w
+                total_w += w
+
+        net_e = np.zeros(shape, dtype=np.float64)
+        net_h = np.zeros(shape, dtype=np.float64)
+        net_s = np.zeros(shape, dtype=np.float64)
+        if total_w > 1e-12:
+            c_norm = c / total_w
+            for k in range(n):
+                ck = float(c_norm[k])
+                if ck != 0.0:
+                    net_e += ck * e_list[k]
+                    net_h += ck * h_list[k]
+                    net_s += ck * s_list[k]
+
+        if pocket_att is not None:
+            net_e = net_e * pocket_att
+            net_h = np.where(net_h > 0.0, net_h * pocket_att, net_h)
+
+        net_e = _gaussian_smooth_3d(net_e, 0.55, self.spacing)
+        net_h = _gaussian_smooth_3d(net_h, 0.55, self.spacing)
+        net_s = _gaussian_smooth_3d(net_s, 0.55, self.spacing)
+
+        scale_e = max(float(np.abs(net_e).max()), 1e-8)
+        scale_h = max(float(np.maximum(net_h, 0.0).max()), _HYDRO_SCALE_FLOOR)
+        scale_s = max(float(np.maximum(-net_s, 0.0).max()), _STERIC_SCALE_FLOOR)
+        return _normalize_cliff_layers(net_e, net_h, net_s, scale_e, scale_h, scale_s)
+
+    def _populate_molecule_cliff_fields(
+        self,
+        w_mat: np.ndarray,
+        pocket_att: Optional[np.ndarray],
+        param_key: tuple,
+    ) -> None:
+        """
+        Compute focus-molecule cliff layers for all compounds in a single smoothed pass and
+        cache each molecule's 4 cliff layers under ``("molecule", k, *param_key)``.
+        """
+        n = len(self.mols)
+        shape = self.grid_shape
+        e_list = [f["electrostatic"] for f in self._mol_fields]
+        h_list = [f["hydrophobic"] for f in self._mol_fields]
+        s_list = [f["shape"] for f in self._mol_fields]
+
+        signed_w = np.zeros((n, n), dtype=np.float64)
+        for i in range(n):
+            for j in range(n):
+                if i == j or w_mat[i, j] <= 0.0:
+                    continue
+                signed_w[i, j] = w_mat[i, j] if self._activities[i] >= self._activities[j] else -w_mat[i, j]
+        w_row_scale = max(float(w_mat.sum(axis=1).max()), 1e-12)
+        coef = (np.diag(signed_w.sum(axis=1)) - signed_w) / w_row_scale  # (n, n) in consensus units
+
+        e_mat = np.stack([e.ravel() for e in e_list], axis=0)  # (n, V)
+        h_mat = np.stack([h.ravel() for h in h_list], axis=0)  # (n, V)
+        s_mat = np.stack([s.ravel() for s in s_list], axis=0)  # (n, V)
+
+        all_net_e = (coef @ e_mat).reshape((n,) + shape)
+        all_net_h = (coef @ h_mat).reshape((n,) + shape)
+        all_net_s = (coef @ s_mat).reshape((n,) + shape)
+        # Preserve nonlinear pocket attenuation on positive net_h BEFORE Gaussian smoothing
+        if pocket_att is not None:
+            all_net_e = all_net_e * pocket_att[None, ...]
+            all_net_h = np.where(all_net_h > 0.0, all_net_h * pocket_att[None, ...], all_net_h)
+
+        mol_scale_e = 1e-8
+        mol_scale_h = _HYDRO_SCALE_FLOOR
+        mol_scale_s = _STERIC_SCALE_FLOOR
+        smoothed: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for k in range(n):
+            se_k = _gaussian_smooth_3d(all_net_e[k], 0.55, self.spacing)
+            sh_k = _gaussian_smooth_3d(all_net_h[k], 0.55, self.spacing)
+            ss_k = _gaussian_smooth_3d(all_net_s[k], 0.55, self.spacing)
+            mol_scale_e = max(mol_scale_e, float(np.abs(se_k).max()))
+            mol_scale_h = max(mol_scale_h, float(np.maximum(sh_k, 0.0).max()))
+            mol_scale_s = max(mol_scale_s, float(np.maximum(-ss_k, 0.0).max()))
+            smoothed.append((se_k, sh_k, ss_k))
+
+        for k, (se_k, sh_k, ss_k) in enumerate(smoothed):
+            self._fields_cache[("molecule", k, *param_key)] = _normalize_cliff_layers(
+                se_k, sh_k, ss_k, mol_scale_e, mol_scale_h, mol_scale_s
+            )
+
     def calc_fields(
         self,
         focus: Optional[Union[int, str]] = None,
@@ -1095,6 +1422,7 @@ class Cliffs:
         Compute 3D volumetric activity-cliff, active-ligand, and explored-space fields across molecules.
 
         Returned grid keys:
+
         - Activity Cliff Fields: ``'ElecPos'`` (Electrostatic Positive), ``'ElecNeg'`` (Electrostatic
           Negative), ``'HydroFav'`` (Favorable Hydrophobic), ``'StericUnfav'`` (Unfavorable Steric,
           computed as the negative component of the combined hydrophobic + vdW-shape difference field).
@@ -1131,206 +1459,50 @@ class Cliffs:
         :return: dict[str, np.ndarray]
             Dictionary mapping field layer names to 3D float64 voxel grids of shape ``self.grid_shape``.
         """
+        if not isinstance(mode, str):
+            raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
         mode_clean = mode.strip().lower()
         if mode_clean not in ("consensus", "molecule"):
             raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
+        if not isinstance(similarity, str):
+            raise ValueError(f"Invalid similarity={similarity!r}. Expected '2d', '3d', or 'hybrid'.")
+        sim_mode = similarity.strip().lower()
+        if sim_mode not in ("2d", "3d", "hybrid"):
+            raise ValueError(f"Invalid similarity={similarity!r}. Expected '2d', '3d', or 'hybrid'.")
+
+        w_val = _validate_finite_float(shape_weight, "shape_weight", ge=0.0, le=1.0)
+        eps_val = _validate_finite_float(eps, "eps", gt=0.0)
+        clip_flag = bool(clip_to_pocket)
+
         focus_idx: Optional[int] = None
         if mode_clean == "molecule":
-            if focus is None:
-                focus_idx = 0
+            focus_idx = 0 if focus is None else self._resolve_mol_index(focus)
+
+        if sim_mode == "3d":
+            param_key = (sim_mode, None, None, None, w_val, eps_val, clip_flag)
+        else:
+            fp_key = fp_type.strip().lower() if isinstance(fp_type, str) else fp_type
+            param_key = (sim_mode, fp_key, int(bits), int(radius), w_val, eps_val, clip_flag)
+        cache_key = (mode_clean, focus_idx, *param_key)
+
+        if cache_key not in self._fields_cache:
+            self._ensure_mol_fields()
+            _, _, sim_comb = self._get_similarity_matrices(
+                similarity=sim_mode,
+                fp_type=fp_type,
+                bits=bits,
+                radius=radius,
+                shape_weight=w_val,
+            )
+            w_mat = _pairwise_disparity_weights(self._activities, sim_comb, eps_val)
+            pocket_att = self._pocket_attenuation(clip_flag)
+            if mode_clean == "consensus":
+                self._fields_cache[cache_key] = self._compute_consensus_cliff_fields(w_mat, pocket_att)
             else:
-                focus_idx = self._resolve_mol_index(focus)
+                self._populate_molecule_cliff_fields(w_mat, pocket_att, param_key)
 
-        cache_key = (
-            mode_clean,
-            focus_idx,
-            similarity.lower(),
-            fp_type.lower(),
-            int(bits),
-            int(radius),
-            round(float(shape_weight), 4),
-            round(float(eps), 4),
-            bool(clip_to_pocket),
-        )
-        if cache_key in self._fields_cache:
-            return {k: v.copy() for k, v in self._fields_cache[cache_key].items()}
-
-        self._ensure_mol_fields()
-        _, _, sim_comb = self._get_similarity_matrices(
-            similarity=similarity,
-            fp_type=fp_type,
-            bits=bits,
-            radius=radius,
-            shape_weight=shape_weight,
-        )
-
-        n = len(self.mols)
-        shape = self.grid_shape
-        e_list = [f["electrostatic"] for f in self._mol_fields]
-        h_list = [f["hydrophobic"] for f in self._mol_fields]
-        s_list = [f["shape"] for f in self._mol_fields]
-
-        # Precompute pairwise disparity weights w[i, j] >= 0 for A_hi > A_lo
-        w_mat = np.zeros((n, n), dtype=np.float64)
-        for i in range(n):
-            for j in range(i + 1, n):
-                delta = abs(float(self._activities[i] - self._activities[j]))
-                if delta <= 1e-12:
-                    continue
-                w = delta / (1.0 - float(sim_comb[i, j]) + float(eps))
-                w_mat[i, j] = w
-                w_mat[j, i] = w
-
-        # Global series-wide SIGNED net accumulation (keep electrostatics, lipophilicity, and shape cleanly separated)
-        _HYDRO_SCALE_FLOOR = 0.15
-        _STERIC_SCALE_FLOOR = 0.20
-        net_e_all = np.zeros(shape, dtype=np.float64)
-        net_h_all = np.zeros(shape, dtype=np.float64)
-        net_s_all = np.zeros(shape, dtype=np.float64)
-        total_w = 0.0
-
-        for i in range(n):
-            for j in range(i + 1, n):
-                w = w_mat[i, j]
-                if w <= 0.0:
-                    continue
-                hi, lo = (i, j) if self._activities[i] >= self._activities[j] else (j, i)
-                de = e_list[hi] - e_list[lo]
-                dh = h_list[hi] - h_list[lo]
-                ds = s_list[hi] - s_list[lo]
-                net_e_all += w * de
-                net_h_all += w * dh
-                net_s_all += w * ds
-                total_w += w
-
-        if total_w > 1e-12:
-            net_e_all /= total_w
-            net_h_all /= total_w
-            net_s_all /= total_w
-
-        # Optional pocket-cavity attenuation (preserves StericUnfav overlap on pocket walls)
-        pocket_att = 1.0
-        if clip_to_pocket and self.protein_path is not None and self._protein_occ_grid is not None:
-            pocket_att = 1.0 - 0.85 * self._protein_occ_grid
-            net_e_all = net_e_all * pocket_att
-            net_h_all = np.where(net_h_all > 0.0, net_h_all * pocket_att, net_h_all)
-
-        # Gentle final sculpting smoothing for clean, rounded isosurfaces
-        net_e_all = _gaussian_smooth_3d(net_e_all, 0.55, self.spacing)
-        net_h_all = _gaussian_smooth_3d(net_h_all, 0.55, self.spacing)
-        net_s_all = _gaussian_smooth_3d(net_s_all, 0.55, self.spacing)
-
-        scale_e = max(float(np.abs(net_e_all).max()), 1e-8)
-
-        if mode_clean == "consensus":
-            elec_pos = np.clip(np.maximum(net_e_all, 0.0) / scale_e, 0.0, 1.0)
-            elec_neg = np.clip(np.maximum(-net_e_all, 0.0) / scale_e, 0.0, 1.0)
-            raw_hydro_fav = np.maximum(net_h_all, 0.0)
-            raw_steric_unfav = np.maximum(-net_s_all, 0.0)
-            scale_h = max(float(raw_hydro_fav.max()), _HYDRO_SCALE_FLOOR)
-            scale_s = max(float(raw_steric_unfav.max()), _STERIC_SCALE_FLOOR)
-            hf_norm = np.clip(raw_hydro_fav / scale_h, 0.0, 1.0)
-            su_norm = np.clip(raw_steric_unfav / scale_s, 0.0, 1.0)
-            hydro_fav = np.where(hf_norm >= su_norm, hf_norm, 0.0)
-            steric_unfav = np.where(su_norm > hf_norm, su_norm, 0.0)
-        else:
-            # Focus-molecule signed cliffs calibrated to the exact dataset-wide peak across all molecules
-            # so flat-SAR molecules shrink and extreme cliffs peak cleanly at 1.0 without engulfing the ligand
-            signed_w = np.zeros((n, n), dtype=np.float64)
-            for i in range(n):
-                for j in range(n):
-                    if i == j or w_mat[i, j] <= 0.0:
-                        continue
-                    signed_w[i, j] = w_mat[i, j] if self._activities[i] >= self._activities[j] else -w_mat[i, j]
-            w_row_scale = max(float(w_mat.sum(axis=1).max()), 1e-12)
-            coef = (np.diag(signed_w.sum(axis=1)) - signed_w) / w_row_scale  # (n, n) in consensus units
-
-            e_mat = np.stack([e.ravel() for e in e_list], axis=0)  # (n, V)
-            h_mat = np.stack([h.ravel() for h in h_list], axis=0)  # (n, V)
-            s_mat = np.stack([s.ravel() for s in s_list], axis=0)  # (n, V)
-
-            all_net_e = (coef @ e_mat).reshape((n,) + shape)
-            all_net_h = (coef @ h_mat).reshape((n,) + shape)
-            all_net_s = (coef @ s_mat).reshape((n,) + shape)
-            if clip_to_pocket and self.protein_path is not None and self._protein_occ_grid is not None:
-                all_net_e = all_net_e * pocket_att[None, ...]
-                all_net_h = np.where(all_net_h > 0.0, all_net_h * pocket_att[None, ...], all_net_h)
-
-            mol_scale_e = 1e-8
-            mol_scale_h = _HYDRO_SCALE_FLOOR
-            mol_scale_s = _STERIC_SCALE_FLOOR
-            net_e_m = None
-            net_h_m = None
-            net_s_m = None
-            for k in range(n):
-                se_k = _gaussian_smooth_3d(all_net_e[k], 0.55, self.spacing)
-                sh_k = _gaussian_smooth_3d(all_net_h[k], 0.55, self.spacing)
-                ss_k = _gaussian_smooth_3d(all_net_s[k], 0.55, self.spacing)
-                mol_scale_e = max(mol_scale_e, float(np.abs(se_k).max()))
-                mol_scale_h = max(mol_scale_h, float(np.maximum(sh_k, 0.0).max()))
-                mol_scale_s = max(mol_scale_s, float(np.maximum(-ss_k, 0.0).max()))
-                if k == focus_idx:
-                    net_e_m = se_k
-                    net_h_m = sh_k
-                    net_s_m = ss_k
-
-            elec_pos = np.clip(np.maximum(net_e_m, 0.0) / mol_scale_e, 0.0, 1.0)
-            elec_neg = np.clip(np.maximum(-net_e_m, 0.0) / mol_scale_e, 0.0, 1.0)
-            hf_norm = np.clip(np.maximum(net_h_m, 0.0) / mol_scale_h, 0.0, 1.0)
-            su_norm = np.clip(np.maximum(-net_s_m, 0.0) / mol_scale_s, 0.0, 1.0)
-            hydro_fav = np.where(hf_norm >= su_norm, hf_norm, 0.0)
-            steric_unfav = np.where(su_norm > hf_norm, su_norm, 0.0)
-
-        # Active Fields (potency-weighted average emphasizing most active compounds)
-        a_min = float(self._activities.min())
-        a_max = float(self._activities.max())
-        a_span = a_max - a_min
-        if a_span > 1e-9:
-            a_norm = (self._activities - a_min) / a_span
-            act_weights = np.exp(3.0 * (a_norm - 1.0))
-        else:
-            act_weights = np.ones(n, dtype=np.float64)
-        act_weights /= act_weights.sum()
-
-        avg_e = np.zeros(shape, dtype=np.float64)
-        avg_h = np.zeros(shape, dtype=np.float64)
-        for idx, wt in enumerate(act_weights):
-            avg_e += wt * e_list[idx]
-            avg_h += wt * h_list[idx]
-        avg_e = avg_e * pocket_att
-
-        scale_ae = max(float(np.abs(avg_e).max()), 1e-8)
-        scale_ah = max(float(avg_h.max()), 1e-8)
-        active_pos = np.clip(np.maximum(avg_e, 0.0) / scale_ae, 0.0, 1.0)
-        active_neg = np.clip(np.maximum(-avg_e, 0.0) / scale_ae, 0.0, 1.0)
-        active_hyd = np.clip(avg_h / scale_ah, 0.0, 1.0)
-
-        # Regions Explored (activity-independent envelopes across the entire series)
-        exp_shape = np.max(np.stack(s_list, axis=0), axis=0)
-        exp_hyd_raw = np.max(np.stack(h_list, axis=0), axis=0)
-        exp_pos_raw = np.max(np.stack([np.maximum(e, 0.0) for e in e_list], axis=0), axis=0) * pocket_att
-        exp_neg_raw = np.max(np.stack([np.maximum(-e, 0.0) for e in e_list], axis=0), axis=0) * pocket_att
-
-        exp_hyd = np.clip(exp_hyd_raw / max(float(exp_hyd_raw.max()), 1e-8), 0.0, 1.0)
-        exp_e_scale = max(float(exp_pos_raw.max()), float(exp_neg_raw.max()), 1e-8)
-        exp_pos = np.clip(exp_pos_raw / exp_e_scale, 0.0, 1.0)
-        exp_neg = np.clip(exp_neg_raw / exp_e_scale, 0.0, 1.0)
-
-        result = {
-            "ElecPos": elec_pos,
-            "ElecNeg": elec_neg,
-            "HydroFav": hydro_fav,
-            "StericUnfav": steric_unfav,
-            "ActivePos": active_pos,
-            "ActiveNeg": active_neg,
-            "ActiveHydrophobic": active_hyd,
-            "ExploredShape": np.clip(exp_shape, 0.0, 1.0),
-            "ExploredHydrophobic": exp_hyd,
-            "ExploredPos": exp_pos,
-            "ExploredNeg": exp_neg,
-        }
-        self._fields_cache[cache_key] = result
-        return {k: v.copy() for k, v in result.items()}
+        base_layers = self._get_base_fields(clip_flag)
+        return {**self._fields_cache[cache_key], **base_layers}
 
     def novelty_scores(
         self,
@@ -1453,6 +1625,14 @@ class Cliffs:
                     eval_shape = tuple(
                         int(s + lo + hi) for s, lo, hi in zip(self.grid_shape, pad_lo, pad_hi)
                     )
+                    n_eval_voxels = eval_shape[0] * eval_shape[1] * eval_shape[2]
+                    if n_eval_voxels > _MAX_GRID_VOXELS:
+                        raise ValueError(
+                            f"Expanded novelty evaluation grid has {n_eval_voxels:,} voxels "
+                            f"(shape={eval_shape}, spacing={self.spacing} Å), exceeding the safety limit "
+                            f"({_MAX_GRID_VOXELS:,}). Ensure query molecules are aligned in the same "
+                            "coordinate frame as the series or increase spacing."
+                        )
                     pad_width = [(int(lo), int(hi)) for lo, hi in zip(pad_lo, pad_hi)]
                     ref_s = np.pad(ref_s, pad_width, mode="constant", constant_values=0.0)
                     ref_h = np.pad(ref_h, pad_width, mode="constant", constant_values=0.0)
@@ -1498,6 +1678,7 @@ class Cliffs:
         clashes.
 
         Requires ``protein_path`` to have been supplied during initialization.
+
         :param mode: str
             Sets the field mode used for pocket attribution. Defaults to ``'consensus'``, which evaluates one fixed
             global consensus SAR map across all compound pairs and is recommended for general pocket summaries and
@@ -1520,28 +1701,27 @@ class Cliffs:
             raise ValueError(
                 "pocket_summary() requires a receptor PDB structure. Pass protein_path when initializing Cliffs."
             )
+        cutoff_val = _validate_finite_float(contact_cutoff, "contact_cutoff", gt=0.0)
+        clash_val = _validate_finite_float(clash_dist, "clash_dist", gt=0.0)
 
         fields = self.calc_fields(focus=focus, mode=mode, **field_kwargs)
         nx, ny, nz = self.grid_shape
-        xs = self.origin[0] + np.arange(nx, dtype=np.float64) * self.spacing
-        ys = self.origin[1] + np.arange(ny, dtype=np.float64) * self.spacing
-        zs = self.origin[2] + np.arange(nz, dtype=np.float64) * self.spacing
+        xs, ys, zs = _grid_axes(self.origin, self.grid_shape, self.spacing)
 
         # Collect unique pocket residues across the ligand series via PLI pocket interface
         pocket_res = self._pli._get_pocket_residues(include_waters=False)
 
         # Differential PLI interactions between upper-half actives and lower-half less-actives (cached)
-        clash_key = round(float(clash_dist), 4)
-        if clash_key not in self._pli_contact_cache:
-            self._pli_contact_cache[clash_key] = self._pli.to_df(
+        if clash_val not in self._pli_contact_cache:
+            self._pli_contact_cache[clash_val] = self._pli.to_df(
                 mol_names=self.mol_names,
                 interactions=[*_CLIFF_PLI_CONTACT_INTERACTIONS, "Clash"],
                 count=False,
                 show_chain=True,
                 drop_empty=False,
-                clash_dist=clash_dist,
+                clash_dist=clash_val,
             )
-        pli_df = self._pli_contact_cache[clash_key]
+        pli_df = self._pli_contact_cache[clash_val]
         res_tags = self._pli._format_residue_tags(pocket_res, show_chain=True)
         n = len(self.mols)
         order = np.argsort(self._activities)
@@ -1551,7 +1731,7 @@ class Cliffs:
 
         prot = self._pli.protein
         prot_conf = prot.GetConformer()
-        cut2 = float(contact_cutoff) ** 2
+        cut2 = cutoff_val ** 2
 
         rows = []
         for res, res_tag in zip(pocket_res, res_tags):
@@ -1574,8 +1754,8 @@ class Cliffs:
                 continue
 
             # Bounding subgrid around residue
-            rmin = res_pts.min(axis=0) - contact_cutoff
-            rmax = res_pts.max(axis=0) + contact_cutoff
+            rmin = res_pts.min(axis=0) - cutoff_val
+            rmax = res_pts.max(axis=0) + cutoff_val
             ix0 = max(0, int(np.searchsorted(xs, rmin[0], side="left")))
             ix1 = min(nx, int(np.searchsorted(xs, rmax[0], side="right")))
             iy0 = max(0, int(np.searchsorted(ys, rmin[1], side="left")))
@@ -1684,6 +1864,7 @@ class Cliffs:
         multiple molecules (``mol='all'`` or a sequence of indices/names), ``savepath`` must be an
         output directory and writes ``<mol_name>_fields.pml`` per molecule with molecule-prefixed
         PyMOL object and group names.
+
         :param savepath: Union[str, os.PathLike]
             Required ``.pml`` file path (single script) or output directory path.
         :param mol: Optional[Union[int, str, list[Union[int, str]], tuple[Union[int, str], ...]]]
@@ -1748,9 +1929,13 @@ class Cliffs:
         """
         if pocket_repr not in ("lines", "sticks", None):
             raise ValueError(f"Invalid pocket_repr={pocket_repr!r}. Expected 'lines', 'sticks', or None.")
+        if not isinstance(style, str):
+            raise ValueError(f"Invalid style={style!r}. Expected 'surface', 'mesh', or 'hybrid'.")
         style_clean = style.strip().lower()
         if style_clean not in ("surface", "mesh", "hybrid"):
             raise ValueError(f"Invalid style={style!r}. Expected 'surface', 'mesh', or 'hybrid'.")
+        iso_val = _validate_finite_float(isolevel, "isolevel", gt=0.0)
+        min_vol_val = _validate_finite_float(min_blob_volume, "min_blob_volume", ge=0.0)
 
         if layers is not None:
             selected_layers = list(layers)
@@ -1766,18 +1951,25 @@ class Cliffs:
 
         rgb_map, _ = _normalize_color_overrides(color)
 
-        # Resolve per-layer transparencies
+        # Validate & resolve per-layer transparencies
         transp_map: dict[str, float] = {}
-        for lname in selected_layers:
-            if transparency is None:
+        if transparency is None:
+            for lname in selected_layers:
                 transp_map[lname] = (
                     _DEFAULT_ELEC_TRANSPARENCY if lname in _ELEC_LAYERS else _DEFAULT_CORE_TRANSPARENCY
                 )
-            elif isinstance(transparency, dict):
+        elif isinstance(transparency, dict):
+            validated_transp = {
+                k: _validate_finite_float(v, f"transparency[{k!r}]", ge=0.0, le=1.0)
+                for k, v in transparency.items()
+            }
+            for lname in selected_layers:
                 default_t = _DEFAULT_ELEC_TRANSPARENCY if lname in _ELEC_LAYERS else _DEFAULT_CORE_TRANSPARENCY
-                transp_map[lname] = float(transparency.get(lname, default_t))
-            else:
-                transp_map[lname] = float(transparency)
+                transp_map[lname] = validated_transp.get(lname, default_t)
+        else:
+            scalar_t = _validate_finite_float(transparency, "transparency", ge=0.0, le=1.0)
+            for lname in selected_layers:
+                transp_map[lname] = scalar_t
 
         # Determine export targets
         if mol is None:
@@ -1790,7 +1982,10 @@ class Cliffs:
             if not mol:
                 raise ValueError("mol sequence cannot be empty.")
             resolved_mode = mode if mode is not None else "molecule"
-            targets = [(self._resolve_mol_index(m), self.mol_names[self._resolve_mol_index(m)]) for m in mol]
+            targets = []
+            for m in mol:
+                idx = self._resolve_mol_index(m)
+                targets.append((idx, self.mol_names[idx]))
         else:
             idx = self._resolve_mol_index(mol)
             resolved_mode = mode if mode is not None else "molecule"
@@ -1806,7 +2001,7 @@ class Cliffs:
             raw_fields = self.calc_fields(focus=focus_idx, mode=resolved_mode, **field_kwargs)
             fields = {
                 lname: _prune_small_components(
-                    raw_fields[lname], float(isolevel), self.spacing, float(min_blob_volume)
+                    raw_fields[lname], iso_val, self.spacing, min_vol_val
                 )
                 for lname in selected_layers
             }
@@ -1833,7 +2028,7 @@ class Cliffs:
                 selected_layers=selected_layers,
                 origin=self.origin,
                 spacing=self.spacing,
-                isolevel=float(isolevel),
+                isolevel=iso_val,
                 transp_map=transp_map,
                 style=style_clean,
                 rgb_map=rgb_map,
@@ -1866,6 +2061,7 @@ class Cliffs:
     ):
         """
         Render an interactive 3D volumetric activity-cliff viewer in Jupyter or Marimo.
+
         :param mol: Optional[Union[int, str]]
             Initial molecule index or name displayed in the viewer (defaults to highest-potency molecule).
         :param mode: str
@@ -1891,9 +2087,14 @@ class Cliffs:
         :param field_kwargs: dict
             Additional keyword arguments forwarded to :meth:`calc_fields`.
         """
+        if not isinstance(mode, str):
+            raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
         mode_clean = mode.strip().lower()
         if mode_clean not in ("consensus", "molecule"):
             raise ValueError(f"Invalid mode={mode!r}. Expected 'consensus' or 'molecule'.")
+        iso_val = _validate_finite_float(isolevel, "isolevel", gt=0.0)
+        opa_val = _validate_finite_float(opacity, "opacity", ge=0.0, le=1.0)
+        win = _validate_window(window)
 
         _, hex_map = _normalize_color_overrides(color)
         init_idx = (
@@ -1911,9 +2112,9 @@ class Cliffs:
                 init_idx=init_idx,
                 init_mode=mode_clean,
                 init_layers=init_layers,
-                init_isolevel=float(isolevel),
-                init_opacity=float(opacity),
-                window=window,
+                init_isolevel=iso_val,
+                init_opacity=opa_val,
+                window=win,
                 hex_map=hex_map,
                 field_kwargs=field_kwargs,
             )
@@ -1921,9 +2122,9 @@ class Cliffs:
             init_idx=init_idx,
             init_mode=mode_clean,
             init_layers=init_layers,
-            init_isolevel=float(isolevel),
-            init_opacity=float(opacity),
-            window=window,
+            init_isolevel=iso_val,
+            init_opacity=opa_val,
+            window=win,
             prefix=prefix,
             hex_map=hex_map,
             field_kwargs=field_kwargs,
