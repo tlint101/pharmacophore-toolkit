@@ -2,13 +2,13 @@
 
 [![Pharmacophore-Toolkit Versions](https://img.shields.io/pypi/v/pharmacophore-toolkit.svg?label=Pharmacophore-Toolkit&color=blue)](https://pypi.org/project/pharmacophore-toolkit/)
 [![Python Versions](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)](https://pypi.org/project/pharmacophore-toolkit/)
-[![Pharmacophore-Toolsets Test](https://github.com/tlint101/pharmacophore-toolkit/actions/workflows/tests.yml/badge.svg)](https://github.com/tlint101/pharmacophore-toolkit/actions/workflows/tests.yml)
+[![Tests](https://github.com/tlint101/pharmacophore-toolkit/actions/workflows/tests.yml/badge.svg)](https://github.com/tlint101/pharmacophore-toolkit/actions/workflows/tests.yml)
 [![Read the Docs](https://readthedocs.org/projects/pharmacophore-toolkit/badge/?version=latest)](https://pharmacophore-toolkit.readthedocs.io/en/latest/#)
 
 
 The Pharmacophore-Toolkit is built on RDKit and allows for building simple pharmacophore models. The
-Pharmacophore-Toolset can generate models from crystal structures, docking poses, or SMILES string. To generate a 3D
-model, a .pml file will be generated. This files contains scripts to generate spheres with color and XYZ coordinates
+Pharmacophore-Toolkit can generate models from crystal structures, docking poses, or SMILES string. To generate a 3D
+model, a .pml file will be generated. This file contains scripts to generate spheres with color and XYZ coordinates
 defined. The final 3D image can be rendered in PyMOL. 
 
 Documentation for the project can be found [here](https://pharmacophore-toolkit.readthedocs.io/en/latest/#).
@@ -120,12 +120,12 @@ the [RDKit blog](https://greglandrum.github.io/rdkit-blog/posts/2020-01-03-simil
 
 Volumetric 3D Cliffs can also be rendered. Unlike the examples above, the volumetric cliffs take into account the 
 protein-ligand interactions. Once calculated, the information can be rendered in the notebook or as a .pml file for use
-in PyMOl. The cliff spheres can be rendered based on activities across a series of molecules or by individual molecules.
+in PyMOL. The cliff spheres can be rendered based on activities across a series of molecules or by individual molecules.
 
 <figure>
     <img src="img/vc_example.png" width="400">
     <figcaption>
-    Example image of volumetric 3D cliffs rendred in PyMOL. The cliffs presented were calculated across a series of 
+    Example image of volumetric 3D cliffs rendered in PyMOL. The cliffs presented were calculated across a series of 
     molecules. Royal Blue - Positive Electrostatics, Crimson Red - Negative Electrostatics, Emerald Teal - Favorable 
     Hydrophobic, Gold - Unfavorable Steric.
     </figcaption>
