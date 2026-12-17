@@ -1,10 +1,15 @@
-name: Pharmacophore-Toolkit Test
+name: Tests
+
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main" ]
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [ "main" ]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -12,7 +17,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # python versions
         python-version: [ "3.11", "3.12", "3.13", "3.14" ]
 
     steps:
@@ -28,10 +32,50 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest
-          pip install -e .
+          pip install -e . pytest
 
-      # run tests
       - name: Run Tests
+        run: pytest -v
+
+  rdkit-lower-bound:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+
+      - name: Install Dependencies (RDKit Lower Bound)
         run: |
-          pytest
+          python -m pip install --upgrade pip
+          pip install -e . "rdkit==2025.9.6" pytest
+
+      - name: Run Tests
+        run: pytest -v
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: 'pip'
+          cache-dependency-path: |
+            pyproject.toml
+            docs/source/requirements.txt
+
+      - name: Install Documentation Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . -r docs/source/requirements.txt
+
+      - name: Build Sphinx Docs (Strict)
+        run: sphinx-build -W -b html docs/source docs/build/html
