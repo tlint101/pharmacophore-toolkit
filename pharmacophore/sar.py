@@ -5,7 +5,6 @@ import re
 import warnings
 import pandas as pd
 import numpy as np
-import py3Dmol
 from PIL import Image
 from rdkit import Chem, DataStructs
 from rdkit.Chem import Draw, rdDepictor, rdFMCS, rdFingerprintGenerator, MACCSkeys
@@ -23,7 +22,9 @@ from pharmacophore._utils import (
     color_convert,
     create_cairo_drawer,
     extract_mol_name,
+    import_ipywidgets,
     import_marimo,
+    import_py3dmol,
     is_hbond_acceptor_nitrogen,
     json_for_script,
     normalize_mol_names,
@@ -747,7 +748,7 @@ class SAR:
 
     def _jupyter_cliffs(self):
         """Output Jupyter interactive window."""
-        import ipywidgets as widgets
+        widgets = import_ipywidgets()
         dropdown = widgets.Dropdown(
             options=[(f"Molecule {i + 1}", i) for i in range(len(self.mols))],
             value=0,
@@ -797,6 +798,7 @@ class SAR:
         mol = self.mols[index]
         mol_block = Chem.MolToMolBlock(mol)
 
+        py3Dmol = import_py3dmol()
         viewer = py3Dmol.view(width=self.window[0], height=self.window[1])
         viewer.setBackgroundColor("white")
 

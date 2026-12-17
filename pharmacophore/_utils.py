@@ -375,6 +375,42 @@ def import_marimo():
     return mo
 
 
+def import_py3dmol():
+    """Import and return ``py3Dmol``, raising ``ModuleNotFoundError`` with an install hint if unavailable."""
+    try:
+        import py3Dmol
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            'py3Dmol is required for interactive Jupyter 3D views (type="jupyter"). '
+            "Install it with: pip install py3Dmol"
+        ) from exc
+    return py3Dmol
+
+
+def import_ipywidgets():
+    """Import and return ``ipywidgets``, raising ``ModuleNotFoundError`` with an install hint if unavailable."""
+    try:
+        import ipywidgets as widgets
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            'ipywidgets is required for interactive Jupyter widget controls (type="jupyter"). '
+            "Install it with: pip install ipywidgets"
+        ) from exc
+    return widgets
+
+
+def import_ipython_display():
+    """Import and return ``IPython.display.display``, raising ``ModuleNotFoundError`` with an install hint if unavailable."""
+    try:
+        from IPython.display import display
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            'IPython is required to display interactive Jupyter widgets (type="jupyter"). '
+            "Install it with: pip install ipython"
+        ) from exc
+    return display
+
+
 def json_for_script(obj) -> str:
     """Serialize ``obj`` to JSON safe for embedding inside an HTML ``<script>`` block."""
     return json.dumps(obj).replace("</", r"<\/").replace("<!--", r"<\!--")

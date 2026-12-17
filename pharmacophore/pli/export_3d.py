@@ -7,7 +7,6 @@ import os
 from typing import Optional, Union
 
 import numpy as np
-import py3Dmol
 from rdkit import Chem
 
 from pharmacophore.constants import (
@@ -21,7 +20,9 @@ from pharmacophore.constants import (
 from pharmacophore._utils import (
     coincident_feature_wedges,
     format_pymol_split_spheres_block,
+    import_ipywidgets,
     import_marimo,
+    import_py3dmol,
     json_for_script,
     pymol_resi_expr,
     resolve_color_palette,
@@ -468,6 +469,7 @@ def _prepare_view_payload(
 
 def _render_pli_jupyter(payload: dict, window: tuple[int, int]):
     """Render an interactive py3Dmol widget in Jupyter for a PLI complex."""
+    py3Dmol = import_py3dmol()
     viewer = py3Dmol.view(width=window[0], height=window[1])
     viewer.setBackgroundColor("white")
     viewer.addModel(payload["pdb_data"], "pdb")
@@ -716,7 +718,7 @@ def _view_pli(
         )
 
     if backend == "jupyter":
-        import ipywidgets as widgets
+        widgets = import_ipywidgets()
 
         dropdown = widgets.Dropdown(
             options=[(lbl, i) for i, lbl in enumerate(labels)],

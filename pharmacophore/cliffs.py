@@ -16,7 +16,6 @@ from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
-import py3Dmol
 from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem, rdFMCS, rdMolAlign, rdMolDescriptors, rdMolTransforms
 
@@ -27,7 +26,10 @@ from pharmacophore.constants import (
 from pharmacophore._utils import (
     coerce_activity_array,
     extract_mol_name,
+    import_ipython_display,
+    import_ipywidgets,
     import_marimo,
+    import_py3dmol,
     json_for_script,
     normalize_mol_names,
     pymol_resi_expr,
@@ -2268,8 +2270,8 @@ class Cliffs:
         hex_map: dict[str, str],
         field_kwargs: dict,
     ):
-        import ipywidgets as widgets
-        from IPython.display import display
+        widgets = import_ipywidgets()
+        display = import_ipython_display()
 
         active_group, explored_group = _resolve_viewer_layer_groups(init_layers)
         iso_min = min(0.01, float(init_isolevel))
@@ -2362,6 +2364,7 @@ class Cliffs:
                 hex_map=hex_map,
                 field_kwargs=field_kwargs,
             )
+            py3Dmol = import_py3dmol()
             viewer = py3Dmol.view(width=window[0], height=window[1])
             viewer.setBackgroundColor("white")
             if scene["pdb_text"] and (cb_prot is None or cb_prot.value):

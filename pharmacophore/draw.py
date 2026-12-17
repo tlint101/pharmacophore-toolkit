@@ -4,7 +4,6 @@ Script to draw pharmacophore
 
 import io
 import math
-import py3Dmol
 import warnings
 import statistics
 import matplotlib.image as img
@@ -16,7 +15,9 @@ from collections import defaultdict
 from pharmacophore.constants import FEATURE_COLORS, INTERACTIVE_COLORS
 from pharmacophore._utils import (
     create_cairo_drawer,
+    import_ipywidgets,
     import_marimo,
+    import_py3dmol,
     json_for_script,
     resolve_color_palette,
 )
@@ -483,7 +484,7 @@ class View:
             return
 
         # dropdown menu
-        import ipywidgets as widgets
+        widgets = import_ipywidgets()
         dropdown = widgets.Dropdown(
             options=[(f"Molecule {i + 1}", i) for i in range(len(mols))],
             value=0,
@@ -498,6 +499,7 @@ class View:
         mol = self.mols[index]
         mol_block = Chem.MolToMolBlock(mol)
 
+        py3Dmol = import_py3dmol()
         viewer = py3Dmol.view(width=self.window[0], height=self.window[1])
         viewer.setBackgroundColor("white")
         viewer.addModel(mol_block, "mol")
