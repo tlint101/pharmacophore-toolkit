@@ -119,8 +119,10 @@ the [RDKit blog](https://greglandrum.github.io/rdkit-blog/posts/2020-01-03-simil
 ### Volumetric 3D Cliffs
 
 Volumetric 3D Cliffs can also be rendered. Unlike the examples above, the volumetric cliffs take into account the 
-protein-ligand interactions. Once calculated, the information can be rendered in the notebook or as a .pml file for use
-in PyMOL. The cliff spheres can be rendered based on activities across a series of molecules or by individual molecules.
+protein-ligand interactions. With activity given as input, it will be normalized and a weighted-average used to compute 
+the 3D grid. This will highlight the conserved 3D features of the most **potent compounds in the given series**. Once 
+calculated, the information can be rendered in the notebook or as a .pml file for use in PyMOL. The cliff spheres can be 
+rendered based on activities across a series of molecules or by individual molecules.
 
 <figure>
     <img src="img/vc_example.png" width="400">
