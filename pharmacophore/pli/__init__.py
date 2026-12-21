@@ -468,6 +468,7 @@ class PLI:
         show_counts: bool = False,
         legend: bool = True,
         color: Optional[dict] = None,
+        divider_color: Union[str, tuple, None] = "#94A3B8",
         xlabel: Optional[str] = None,
         orient: str = "y",
         dpi: int = 300,
@@ -493,6 +494,8 @@ class PLI:
         :param color: Optional[dict]
             Optional dictionary overriding default PROLIG_COLORS entries by interaction type (e.g.,
             {'HBDonor': '#1E40AF', 'Hydrophobic': '#2E8B57'}).
+        :param divider_color: Union[str, tuple, None]
+            Set the color for the group-separator divider. Defaults to #94A3B8.
         :param xlabel: Optional[str]
                         Optional X-axis title displayed below the molecule/pose labels.
         :param orient: str
@@ -525,6 +528,7 @@ class PLI:
             savefig=savefig,
             figsize=figsize,
             orient=orient,
+            divider_color=divider_color,
             **to_df_kwargs,
         )
 

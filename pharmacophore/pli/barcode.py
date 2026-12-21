@@ -8,7 +8,7 @@ import math
 import re
 from typing import Optional, Union
 
-from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.colors import BoundaryNorm, ListedColormap, is_color_like
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
@@ -389,6 +389,7 @@ def _plot_barcode(
     savefig: Optional[str] = None,
     figsize: Optional[tuple[float, float]] = None,
     orient: str = "y",
+    divider_color: Union[str, tuple, None] = "#94A3B8",
     **to_df_kwargs,
 ):
     """Render the categorical interaction fingerprint barcode plot for ``PLI.plot_barcode()``."""
@@ -397,6 +398,10 @@ def _plot_barcode(
     if not isinstance(orient, str) or orient.strip().lower() not in ("x", "y"):
         raise ValueError(f"Invalid orient={orient!r}. Expected 'x' or 'y'.")
     orient_norm = orient.strip().lower()
+    if divider_color is not None and not is_color_like(divider_color):
+        raise ValueError(
+            f"Invalid divider_color={divider_color!r}. Expected a valid Matplotlib color or None."
+        )
 
     dpi_val, plot_figsize = _validate_dpi_and_figsize(dpi, figsize, default_figsize=None)
 
@@ -499,9 +504,10 @@ def _plot_barcode(
     ax.set_xlim(0.0, float(n_x))
     ax.set_ylim(float(n_y), 0.0)
 
-    div_fn = ax.axvline if is_horiz else ax.axhline
-    for div in dividers:
-        div_fn(div, color="#94A3B8", linewidth=0.9, zorder=3)
+    if divider_color is not None:
+        div_fn = ax.axvline if is_horiz else ax.axhline
+        for div in dividers:
+            div_fn(div, color=divider_color, linewidth=0.9, zorder=3)
 
     y_pos, y_lbls = (
         (np.arange(n_mols, dtype=float) + 0.5, mol_labels)
