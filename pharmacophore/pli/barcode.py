@@ -4,6 +4,7 @@ interaction fingerprint barcode plotting (``PLI.plot_barcode``) for :mod:`pharma
 """
 
 from collections.abc import Sequence
+import math
 import re
 from typing import Optional, Union
 
@@ -133,7 +134,7 @@ def _prepare_barcode_rows(
     df: pd.DataFrame,
     group_by: str,
 ) -> tuple[list[tuple[str, str, str]], list[float], list[str], list[float]]:
-    """Parse, sort, and compute Y-axis tick centers and divider lines for ``PLI.plot_barcode()``."""
+    """Parse, sort, and compute tick centers and divider lines for ``PLI.plot_barcode()``."""
     raw_cols = [
         c
         for c in df.columns
@@ -360,6 +361,20 @@ def _build_interaction_df(
     return df
 
 
+def _compute_horiz_legend_ncol(
+    fig_width_in: float,
+    labels: Sequence[str],
+    *,
+    fontsize: float = 8.5,
+) -> int:
+    """Estimate legend columns fitting inside ``fig_width_in`` (refined against rendered bbox)."""
+    usable_w = max(float(fig_width_in) - 0.30, 0.8)
+    avg_chars = sum(len(str(lbl)) for lbl in labels) / max(len(labels), 1)
+    # Approximate mean single-column legend width in inches (patch + padding + text + columnspacing).
+    est_col_w = 0.42 + avg_chars * (fontsize / 8.5) * 0.068
+    return max(1, min(len(labels), int(usable_w // est_col_w)))
+
+
 def _plot_barcode(
     pli,
     *,
@@ -373,11 +388,15 @@ def _plot_barcode(
     show: bool = True,
     savefig: Optional[str] = None,
     figsize: Optional[tuple[float, float]] = None,
+    orient: str = "y",
     **to_df_kwargs,
 ):
     """Render the categorical interaction fingerprint barcode plot for ``PLI.plot_barcode()``."""
     if group_by not in ("residue", "interaction"):
         raise ValueError(f"Invalid group_by={group_by!r}. Expected 'residue' or 'interaction'.")
+    if not isinstance(orient, str) or orient.strip().lower() not in ("x", "y"):
+        raise ValueError(f"Invalid orient={orient!r}. Expected 'x' or 'y'.")
+    orient_norm = orient.strip().lower()
 
     dpi_val, plot_figsize = _validate_dpi_and_figsize(dpi, figsize, default_figsize=None)
 
@@ -396,7 +415,7 @@ def _plot_barcode(
         mol_labels = data["mol_name"].astype(str).tolist()
     else:
         mol_labels = [str(i) for i in data.index]
-    parsed, ytick_pos, ytick_labels, dividers = _prepare_barcode_rows(data, group_by)
+    parsed, tick_pos, tick_labels, dividers = _prepare_barcode_rows(data, group_by)
 
     n_mols = len(data)
     n_rows = len(parsed)
@@ -432,7 +451,32 @@ def _plot_barcode(
     )
     norm = BoundaryNorm(np.arange(-0.5, len(present_interactions) + 1.5, 1.0), cmap.N)
 
-    if plot_figsize is None:
+    max_mol_len = max((len(lbl) for lbl in mol_labels), default=0)
+    max_tag_len = max((len(lbl) for lbl in tick_labels), default=0)
+    is_horiz = orient_norm == "x"
+    mat = z_mat.T if is_horiz else z_mat
+    n_x, n_y = (n_rows, n_mols) if is_horiz else (n_mols, n_rows)
+
+    leg_fontsize = 8.5
+    leg_title_fontsize = 9.0
+    leg_ncol = 1
+    if is_horiz:
+        if plot_figsize is None:
+            left_pad_in = min(2.8, max(0.65, max_mol_len * 0.075 + 0.30))
+            data_w = max(2.8, min(18.0, 0.32 * n_rows + 0.6))
+            fig_w = data_w + left_pad_in + 0.3
+            data_h = max(0.55, min(14.0, 0.42 * n_mols + 0.20))
+            x_lbl_h = min(1.6, max(0.55, max_tag_len * 0.058 + 0.25))
+            xlabel_h = 0.32 if xlabel else 0.0
+            leg_h = 0.0
+            if legend and present_interactions:
+                leg_ncol = _compute_horiz_legend_ncol(fig_w, present_interactions, fontsize=leg_fontsize)
+                leg_rows = math.ceil(len(present_interactions) / leg_ncol)
+                leg_h = 0.34 + 0.22 * leg_rows + 0.14
+            plot_figsize = (fig_w, data_h + x_lbl_h + xlabel_h + leg_h + 0.24)
+        elif legend and present_interactions:
+            leg_ncol = _compute_horiz_legend_ncol(plot_figsize[0], present_interactions, fontsize=leg_fontsize)
+    elif plot_figsize is None:
         height = max(2.8, min(18.0, 0.30 * n_rows + 1.2))
         base_w = max(2.4, min(14.0, 0.70 * n_mols + 1.2))
         legend_pad = 1.8 if legend else 0.4
@@ -443,39 +487,59 @@ def _plot_barcode(
     ax.set_facecolor("white")
 
     ax.pcolormesh(
-        np.arange(n_mols + 1),
-        np.arange(n_rows + 1),
-        z_mat,
+        np.arange(n_x + 1),
+        np.arange(n_y + 1),
+        mat,
         cmap=cmap,
         norm=norm,
         edgecolors="white",
         linewidth=0.8,
         shading="flat",
     )
-    ax.set_xlim(0.0, float(n_mols))
-    ax.set_ylim(float(n_rows), 0.0)
+    ax.set_xlim(0.0, float(n_x))
+    ax.set_ylim(float(n_y), 0.0)
 
-    for div_y in dividers:
-        ax.axhline(y=div_y, color="#94A3B8", linewidth=0.9, zorder=3)
+    div_fn = ax.axvline if is_horiz else ax.axhline
+    for div in dividers:
+        div_fn(div, color="#94A3B8", linewidth=0.9, zorder=3)
 
-    ax.set_yticks(ytick_pos)
-    ax.set_yticklabels(ytick_labels, fontsize=8.5, color="#1E293B")
+    y_pos, y_lbls = (
+        (np.arange(n_mols, dtype=float) + 0.5, mol_labels)
+        if is_horiz
+        else (tick_pos, tick_labels)
+    )
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(y_lbls, fontsize=8.5, color="#1E293B")
     ax.tick_params(axis="y", length=0, pad=6)
 
-    max_lbl_len = max((len(lbl) for lbl in mol_labels), default=0)
-    if n_mols <= 5 and max_lbl_len <= 14:
-        x_rot, x_ha, rot_mode = 0, "center", "default"
-    elif n_mols <= 30:
-        x_rot, x_ha, rot_mode = 45, "right", "anchor"
+    if is_horiz:
+        ax.set_xticks(tick_pos)
+        ax.set_xticklabels(
+            tick_labels,
+            fontsize=8.5,
+            color="#1E293B",
+            rotation=45,
+            ha="right",
+            rotation_mode="anchor",
+        )
+        if group_by == "residue":
+            ax.tick_params(axis="x", length=0, pad=6)
+        else:
+            ax.tick_params(axis="x", length=3, color="#CBD5E1", pad=4)
     else:
-        x_rot, x_ha, rot_mode = 90, "center", "default"
+        if n_mols <= 5 and max_mol_len <= 14:
+            x_rot, x_ha, rot_mode = 0, "center", "default"
+        elif n_mols <= 30:
+            x_rot, x_ha, rot_mode = 45, "right", "anchor"
+        else:
+            x_rot, x_ha, rot_mode = 90, "center", "default"
 
-    ax.set_xticks(np.arange(n_mols, dtype=float) + 0.5)
-    tick_kw = {"fontsize": 8.5, "color": "#1E293B", "rotation": x_rot, "ha": x_ha}
-    if rot_mode == "anchor":
-        tick_kw["rotation_mode"] = "anchor"
-    ax.set_xticklabels(mol_labels, **tick_kw)
-    ax.tick_params(axis="x", length=3, color="#CBD5E1", pad=4)
+        ax.set_xticks(np.arange(n_mols, dtype=float) + 0.5)
+        tick_kw = {"fontsize": 8.5, "color": "#1E293B", "rotation": x_rot, "ha": x_ha}
+        if rot_mode == "anchor":
+            tick_kw["rotation_mode"] = "anchor"
+        ax.set_xticklabels(mol_labels, **tick_kw)
+        ax.tick_params(axis="x", length=3, color="#CBD5E1", pad=4)
 
     for spine in ax.spines.values():
         spine.set_edgecolor("#CBD5E1")
@@ -492,9 +556,10 @@ def _plot_barcode(
             for c in range(n_mols):
                 val = counts[r, c]
                 if val > 0:
+                    tx, ty = (r + 0.5, c + 0.5) if is_horiz else (c + 0.5, r + 0.5)
                     ax.text(
-                        c + 0.5,
-                        r + 0.5,
+                        tx,
+                        ty,
                         f"{int(round(val))}",
                         ha="center",
                         va="center",
@@ -504,6 +569,7 @@ def _plot_barcode(
                         zorder=4,
                     )
 
+    top_rect = 1.0
     if legend and present_interactions:
         handles = [
             patches.Patch(
@@ -514,19 +580,40 @@ def _plot_barcode(
             )
             for it in present_interactions
         ]
-        ax.legend(
-            handles=handles,
-            bbox_to_anchor=(1.02, 1.0),
-            loc="upper left",
-            borderaxespad=0.0,
-            frameon=True,
-            facecolor="white",
-            edgecolor="#CBD5E1",
-            framealpha=0.95,
-            fontsize=8.5,
-            title="Interaction",
-            title_fontsize=9.0,
-        )
+        legend_kw = {
+            "handles": handles,
+            "frameon": True,
+            "facecolor": "white",
+            "edgecolor": "#CBD5E1",
+            "framealpha": 0.95,
+            "fontsize": leg_fontsize,
+            "title": "Interaction",
+            "title_fontsize": leg_title_fontsize,
+        }
+        if is_horiz:
+            legend_kw.update(
+                loc="upper center",
+                bbox_to_anchor=(0.5, 0.99),
+                columnspacing=1.2,
+                handletextpad=0.5,
+            )
+            while True:
+                leg = fig.legend(ncol=leg_ncol, **legend_kw)
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer()
+                if leg_ncol == 1 or leg.get_window_extent(renderer=renderer).width <= float(fig.bbox.width) - 8.0:
+                    break
+                leg.remove()
+                leg_ncol -= 1
+            leg_bbox = leg.get_window_extent(renderer=renderer)
+            fig_h_in = max(float(plot_figsize[1]), 1e-3)
+            gap_frac = min(0.03, 0.08 / fig_h_in)
+            top_rect = max(0.05, min(0.98, (leg_bbox.y0 / float(fig.bbox.height)) - gap_frac))
+        else:
+            ax.legend(bbox_to_anchor=(1.02, 1.0), loc="upper left", borderaxespad=0.0, **legend_kw)
 
-    fig.tight_layout()
+    if top_rect == 1.0:
+        fig.tight_layout()
+    else:
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, top_rect))
     return _finalize_matplotlib_figure(fig, savefig=savefig, dpi=dpi_val, show=show)

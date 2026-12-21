@@ -469,6 +469,7 @@ class PLI:
         legend: bool = True,
         color: Optional[dict] = None,
         xlabel: Optional[str] = None,
+        orient: str = "y",
         dpi: int = 300,
         show: bool = True,
         savefig: Optional[str] = None,
@@ -493,7 +494,9 @@ class PLI:
             Optional dictionary overriding default PROLIG_COLORS entries by interaction type (e.g.,
             {'HBDonor': '#1E40AF', 'Hydrophobic': '#2E8B57'}).
         :param xlabel: Optional[str]
-            Optional X-axis title displayed below the molecule/pose labels.
+                        Optional X-axis title displayed below the molecule/pose labels.
+        :param orient: str
+            Set the orientation of the figure. Accepts ``'y'`` (vertical, default) or ``'x'`` (horizontal) layouts.
         :param dpi: int
             Output resolution in dots per inch when saving raster figures. Defaults to 300.
         :param show: bool
@@ -521,6 +524,7 @@ class PLI:
             show=show,
             savefig=savefig,
             figsize=figsize,
+            orient=orient,
             **to_df_kwargs,
         )
 
