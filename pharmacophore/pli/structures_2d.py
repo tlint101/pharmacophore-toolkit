@@ -46,34 +46,34 @@ _AROMATIC_2D_SPECS: dict[str, tuple[str, tuple[int, ...]]] = {
     "TRP": ("[*]c1c[nH]c2ccccc12", (4, 5, 6, 7, 8, 9)),
 }
 
-# (smiles, default_contact_idx, anchor_heavy_idx, aux_contacts) keyed by (canonical_res, donor_variant)
-_SIDECHAIN_2D_SPECS: dict[tuple[str, bool], tuple[str, int, int, dict[str, int]]] = {
-    ("LYS", True): ("[*]C[NH2+][H]", 3, 2, {"NZ": 3}),
-    ("LYS", False): ("[*]C[NH3+]", 2, 1, {"NZ": 2}),
-    ("ARG", True): ("[*]NC(=[NH2+])N[H]", 5, 4, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 5}),
-    ("ARG", False): ("[*]NC(=[NH2+])N", 3, 2, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 4}),
-    ("ASP", True): ("[*]C(=O)O[H]", 4, 3, {"OD1": 2, "OD2": 4}),
-    ("ASP", False): ("[*]C(=O)[O-]", 2, 1, {"OD1": 2, "OD2": 3}),
-    ("GLU", True): ("[*]C(=O)O[H]", 4, 3, {"OE1": 2, "OE2": 4}),
-    ("GLU", False): ("[*]C(=O)[O-]", 2, 1, {"OE1": 2, "OE2": 3}),
-    ("ASN", True): ("[*]C(=O)N([H])[H]", 4, 3, {"OD1": 2, "ND2": 4}),
-    ("ASN", False): ("[*]C(=O)N", 2, 1, {"OD1": 2, "ND2": 3}),
-    ("GLN", True): ("[*]C(=O)N([H])[H]", 4, 3, {"OE1": 2, "NE2": 4}),
-    ("GLN", False): ("[*]C(=O)N", 2, 1, {"OE1": 2, "NE2": 3}),
-    ("SER", True): ("[*]CO[H]", 3, 2, {"OG": 3}),
-    ("SER", False): ("[*]CO", 2, 1, {"OG": 2}),
-    ("THR", True): ("[*]CO[H]", 3, 2, {"OG1": 3}),
-    ("THR", False): ("[*]CO", 2, 1, {"OG1": 2}),
-    ("CYS", True): ("[*]CS[H]", 3, 2, {"SG": 3}),
-    ("CYS", False): ("[*]CS", 2, 1, {"SG": 2}),
-    ("MET", True): ("[*]CSC", 2, 1, {"SD": 2}),
-    ("MET", False): ("[*]CSC", 2, 1, {"SD": 2}),
-    ("TYR", True): ("[*]c1ccc(O[H])cc1", 6, 5, {"OH": 6}),
-    ("TYR", False): ("[*]c1ccc(O)cc1", 5, 4, {"OH": 5}),
-    ("HIS", True): ("[*]c1c[n]([H])cn1", 4, 3, {"NE2": 4, "ND1": 6}),
-    ("HIS", False): ("[*]c1c[nH]cn1", 5, 1, {"NE2": 3, "ND1": 5}),
-    ("TRP", True): ("[*]c1c[n]([H])c2ccccc12", 4, 3, {"NE1": 4}),
-    ("TRP", False): ("[*]c1c[n]([H])c2ccccc12", 4, 3, {"NE1": 4}),
+# (smiles, default_contact_idx, aux_contacts) keyed by (canonical_res, donor_variant)
+_SIDECHAIN_2D_SPECS: dict[tuple[str, bool], tuple[str, int, dict[str, int]]] = {
+    ("LYS", True): ("[*]C[NH2+][H]", 3, {"NZ": 3}),
+    ("LYS", False): ("[*]C[NH3+]", 2, {"NZ": 2}),
+    ("ARG", True): ("[*]NC(=[NH2+])N[H]", 5, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 5}),
+    ("ARG", False): ("[*]NC(=[NH2+])N", 3, {"NE": 1, "CZ": 2, "NH1": 3, "NH2": 4}),
+    ("ASP", True): ("[*]C(=O)O[H]", 4, {"OD1": 2, "OD2": 4}),
+    ("ASP", False): ("[*]C(=O)[O-]", 2, {"OD1": 2, "OD2": 3}),
+    ("GLU", True): ("[*]C(=O)O[H]", 4, {"OE1": 2, "OE2": 4}),
+    ("GLU", False): ("[*]C(=O)[O-]", 2, {"OE1": 2, "OE2": 3}),
+    ("ASN", True): ("[*]C(=O)N([H])[H]", 4, {"OD1": 2, "ND2": 4}),
+    ("ASN", False): ("[*]C(=O)N", 2, {"OD1": 2, "ND2": 3}),
+    ("GLN", True): ("[*]C(=O)N([H])[H]", 4, {"OE1": 2, "NE2": 4}),
+    ("GLN", False): ("[*]C(=O)N", 2, {"OE1": 2, "NE2": 3}),
+    ("SER", True): ("[*]CO[H]", 3, {"OG": 3}),
+    ("SER", False): ("[*]CO", 2, {"OG": 2}),
+    ("THR", True): ("[*]CO[H]", 3, {"OG1": 3}),
+    ("THR", False): ("[*]CO", 2, {"OG1": 2}),
+    ("CYS", True): ("[*]CS[H]", 3, {"SG": 3}),
+    ("CYS", False): ("[*]CS", 2, {"SG": 2}),
+    ("MET", True): ("[*]CSC", 2, {"SD": 2}),
+    ("MET", False): ("[*]CSC", 2, {"SD": 2}),
+    ("TYR", True): ("[*]c1ccc(O[H])cc1", 6, {"OH": 6}),
+    ("TYR", False): ("[*]c1ccc(O)cc1", 5, {"OH": 5}),
+    ("HIS", True): ("[*]c1c[n]([H])cn1", 4, {"NE2": 4, "ND1": 6}),
+    ("HIS", False): ("[*]c1c[nH]cn1", 5, {"NE2": 3, "ND1": 5}),
+    ("TRP", True): ("[*]c1c[n]([H])c2ccccc12", 4, {"NE1": 4}),
+    ("TRP", False): ("[*]c1c[nH]c2ccccc12", 3, {"NE1": 3}),
 }
 
 
@@ -94,7 +94,6 @@ def _build_residue_2d_template(
     )
 
     contact_idx: Optional[int] = None
-    anchor_heavy_idx: Optional[int] = None
     stub_idx: Optional[int] = None
     ring_indices: Optional[tuple[int, ...]] = None
     label_map: dict[int, str] = {}
@@ -102,36 +101,52 @@ def _build_residue_2d_template(
     aux_contacts: dict[str, int] = {}
 
     if canon in WATER_RESIDUES:
-        smi, contact_idx, anchor_heavy_idx = (
-            ("[H]O[H]", 0, 1) if is_prot_donor else ("O", 0, 0)
-        )
+        smi, contact_idx = ("[H]O[H]", 0) if is_prot_donor else ("O", 0)
     elif canon in METAL_RESIDUES:
-        smi, contact_idx, anchor_heavy_idx = "[*]", 0, 0
+        smi, contact_idx, stub_idx = "[*]", 0, 0
         label_map = {0: res_label}
     elif is_backbone:
         label_map = {0: "R", 4: res_label, 6: "R"}
+        stub_idx = 4
         wedge_bond = (3, 4)
         if is_prot_donor:
-            smi, contact_idx, anchor_heavy_idx = "[*]C(=O)[CH]([*])N([*])[H]", 7, 5
+            smi, contact_idx = "[*]C(=O)[CH]([*])N([*])[H]", 7
             aux_contacts = {"N": 7, "O": 2}
         else:
             smi = "[*]C(=O)[CH]([*])N[*]"
-            contact_idx, anchor_heavy_idx = (5, 3) if pname == "N" else (2, 1)
+            contact_idx = 5 if pname == "N" else 2
             aux_contacts = {"O": 2, "N": 5}
     elif is_arom:
         smi, ring_indices = _AROMATIC_2D_SPECS.get(canon, _AROMATIC_2D_SPECS["PHE"])
         stub_idx = 0
         label_map = {0: res_label}
     else:
-        donor_variant = is_prot_donor or (canon == "HIS" and interaction_type == "Ionic")
-        spec = _SIDECHAIN_2D_SPECS.get((canon, donor_variant))
-        if spec is not None:
-            smi, contact_idx, anchor_heavy_idx, aux_spec = spec
-            aux_contacts = dict(aux_spec)
-            if canon in ("ASP", "GLU") and not donor_variant and interaction_type == "Ionic":
-                contact_idx = 3
+        stub_idx = 0
+        if is_prot_donor and canon == "ARG" and pname == "NH1":
+            smi, contact_idx = "[*]NC(=[NH+][H])N", 4
+            aux_contacts = {"NE": 1, "CZ": 2, "NH1": 4, "NH2": 5}
+        elif is_prot_donor and canon == "ARG" and pname == "NE":
+            smi, contact_idx = "[*]N([H])C(=[NH2+])N", 2
+            aux_contacts = {"NE": 2, "CZ": 3, "NH1": 4, "NH2": 5}
+        elif is_prot_donor and canon == "HIS" and pname == "ND1":
+            smi, contact_idx = "[*]c1cnc[n]1[H]", 6
+            aux_contacts = {"NE2": 3, "ND1": 6}
+        elif canon == "HIS" and interaction_type == "Ionic":
+            smi, contact_idx = "[*]c1c[nH+]c[nH]1", 3
+            aux_contacts = {"NE2": 3, "ND1": 5}
         else:
-            smi, contact_idx, anchor_heavy_idx = "[*]C", 1, 0
+            spec = _SIDECHAIN_2D_SPECS.get((canon, is_prot_donor))
+            if spec is not None:
+                smi, contact_idx, aux_spec = spec
+                aux_contacts = dict(aux_spec)
+                if is_prot_donor and canon == "ASP" and pname == "OD1":
+                    aux_contacts = {"OD1": 4, "OD2": 2}
+                elif is_prot_donor and canon == "GLU" and pname == "OE1":
+                    aux_contacts = {"OE1": 4, "OE2": 2}
+                elif canon in ("ASP", "GLU") and not is_prot_donor and interaction_type == "Ionic":
+                    contact_idx = 3
+            else:
+                smi, contact_idx = "[*]C", 1
         label_map = {0: res_label}
 
     ps = Chem.SmilesParserParams()
@@ -178,7 +193,6 @@ def _build_residue_2d_template(
         "mol": mol,
         "base_coords": pts,
         "contact_idx": contact_idx,
-        "anchor_heavy_idx": anchor_heavy_idx,
         "stub_idx": stub_idx,
         "ring_indices": ring_indices,
         "aux_contacts": aux_contacts,
@@ -199,8 +213,6 @@ def _resolve_template_contact_idx(tpl: dict, rec: dict) -> int:
             heavy_nbrs = [nbr.GetIdx() for nbr in atom.GetNeighbors() if nbr.GetAtomicNum() > 1]
             if heavy_nbrs:
                 return int(heavy_nbrs[0])
-            if tpl.get("anchor_heavy_idx") is not None:
-                return int(tpl["anchor_heavy_idx"])
     return idx
 
 
@@ -215,7 +227,7 @@ def _rotate_translate_2d(
     sn = float(np.linalg.norm(src_vec))
     dn = float(np.linalg.norm(dst_dir))
     if sn < 1e-8 or dn < 1e-8:
-        return base_pts.copy()
+        return (base_pts - origin).copy()
 
     ex = dst_dir / dn
     ey = np.array([-ex[1], ex[0]], dtype=float)
@@ -231,66 +243,154 @@ def _rotate_translate_2d(
     return proj_x[:, None] * ex + proj_y[:, None] * ey
 
 
+def _atom_outward_vec(mol: Chem.Mol, base: np.ndarray, idx: int) -> np.ndarray:
+    """Return the averaged outward unit vector at ``idx`` away from its bonded neighbors."""
+    atom = mol.GetAtomWithIdx(idx)
+    nbrs = [nb.GetIdx() for nb in atom.GetNeighbors()]
+    if atom.GetAtomicNum() != 1:
+        # Exclude explicit Hs so heavy-atom outward bisectors align cleanly on donor/ring templates.
+        nbrs = [nb for nb in nbrs if mol.GetAtomWithIdx(nb).GetAtomicNum() != 1] or nbrs
+    vec = np.zeros(2, dtype=float)
+    for nb_idx in nbrs:
+        diff = base[idx] - base[nb_idx]
+        nrm = float(np.linalg.norm(diff))
+        if nrm > 1e-8:
+            vec += diff / nrm
+    return vec
+
+
+def _collapse_same_site_contacts(mol: Chem.Mol, contact_idxs: tuple[int, ...]) -> tuple[int, ...]:
+    """Drop any heavy atom whose bonded explicit H is already in ``contact_idxs``."""
+    h_parents = {
+        nb.GetIdx()
+        for ci in contact_idxs
+        if mol.GetAtomWithIdx(ci).GetAtomicNum() == 1
+        for nb in mol.GetAtomWithIdx(ci).GetNeighbors()
+    }
+    return tuple(ci for ci in contact_idxs if ci not in h_parents) or contact_idxs
+
+
 def _orient_fragment_coords(
     tpl: dict,
     anchor_xy: np.ndarray,
     theta: float,
     dist: float,
     lig_pts: np.ndarray,
-    l_bond: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Place a 2D residue template at ``(theta, dist)`` around ``anchor_xy``, pointing its reactive
-    contact atom toward the ligand while flipping laterally for optimal ligand clearance.
+    Place a 2D residue template at ``(theta, dist)`` around ``anchor_xy``, rotating its resolved
+    contact atom(s) toward the ligand and choosing the lateral reflection that maximizes non-contact
+    and residue-label clearance while preventing self-crossed multi-contact connectors.
     """
     u = np.array([np.cos(theta), np.sin(theta)], dtype=float)
     w = -u
     q = anchor_xy + dist * u
     base = tpl["base_coords"]
     mol = tpl["mol"]
+    stub_idx = tpl.get("stub_idx")
 
     if len(base) == 1:
         return np.tile(q, (1, 1)), q
 
-    best_pts = None
-    best_clear = -1e18
-
-    if tpl["ring_indices"] is not None:
-        r_idxs = list(tpl["ring_indices"])
-        c0 = base[r_idxs].mean(axis=0)
-        v_cur = base[tpl["stub_idx"]] - c0
+    def _pick_best_flip(
+        origin: np.ndarray,
+        v_cur: np.ndarray,
+        dst_dir: np.ndarray,
+        eval_idxs: list[int],
+        *,
+        clr_weight: float = 1.0,
+        stub_weight: float = 0.0,
+        targets: Optional[list[tuple[int, np.ndarray]]] = None,
+    ) -> np.ndarray:
+        best_pts = None
+        best_score = -1e18
         for flip in (False, True):
-            rot = _rotate_translate_2d(base, c0, v_cur, u, flip_y=flip)
-            cand = rot + q
+            cand = _rotate_translate_2d(base, origin, v_cur, dst_dir, flip_y=flip) + q
             clr = min(
                 float(np.linalg.norm(lig_pts - cand[i], axis=1).min())
-                for i in range(len(cand))
+                for i in eval_idxs
             )
-            if clr > best_clear:
-                best_clear = clr
+            score = clr_weight * clr
+            if stub_weight > 0.0 and stub_idx is not None:
+                score += stub_weight * float(np.linalg.norm(lig_pts - cand[stub_idx], axis=1).min())
+            if targets:
+                score -= float(np.mean([np.linalg.norm(cand[ci] - t_xy) for ci, t_xy in targets]))
+                for i_t in range(len(targets)):
+                    ci1, t1 = targets[i_t]
+                    for j_t in range(i_t + 1, len(targets)):
+                        ci2, t2 = targets[j_t]
+                        if ci1 != ci2 and _segments_intersect_2d(cand[ci1], t1, cand[ci2], t2):
+                            score -= 10.0
+            if score > best_score:
+                best_score = score
                 best_pts = cand
-        return best_pts, q
+        return best_pts
 
-    c_idx = tpl["contact_idx"]
-    h_idx = tpl["anchor_heavy_idx"]
-    origin = base[h_idx]
-    v_cur = base[c_idx] - origin
-    is_collinear_h = mol.GetAtomWithIdx(c_idx).GetAtomicNum() == 1 and c_idx != h_idx
+    if tpl["ring_indices"] is not None:
+        c0 = base[list(tpl["ring_indices"])].mean(axis=0)
+        v_cur = base[stub_idx] - c0
+        return _pick_best_flip(c0, v_cur, u, list(range(len(base)))), q
 
-    for flip in (False, True):
-        rot = _rotate_translate_2d(base, origin, v_cur, w, flip_y=flip)
-        if is_collinear_h:
-            rot[c_idx] = rot[h_idx] + l_bond * w
-        cand = rot + (q - rot[c_idx])
-        clr = min(
-            float(np.linalg.norm(lig_pts - cand[i], axis=1).min())
-            for i in range(len(cand))
+    resolved = tpl.get("resolved_contacts")
+    raw_c = tuple(resolved) if resolved else (int(tpl["contact_idx"]),)
+    c_idxs = _collapse_same_site_contacts(mol, raw_c)
+    c_set = set(c_idxs)
+    non_contact = [i for i in range(len(base)) if i not in c_set]
+    eval_idxs = non_contact if non_contact else list(range(len(base)))
+
+    if len(c_idxs) > 1:
+        origin = base[list(c_idxs)].mean(axis=0)
+        v_cur = np.zeros(2, dtype=float)
+        for ci in c_idxs:
+            av = _atom_outward_vec(mol, base, ci)
+            an = float(np.linalg.norm(av))
+            if an > 1e-8:
+                v_cur += av / an
+        if float(np.linalg.norm(v_cur)) < 1e-5:
+            if stub_idx is not None and stub_idx not in c_set:
+                v_cur = origin - base[stub_idx]
+            else:
+                back_pt = base[non_contact].mean(axis=0) if non_contact else base[0]
+                v_cur = origin - back_pt
+        targets = tpl.get("contact_targets") or []
+        use_targets = (
+            targets
+            if len(targets) >= 2
+            and any(float(np.linalg.norm(targets[0][1] - t_xy)) > 1e-4 for _, t_xy in targets[1:])
+            else None
         )
-        if clr > best_clear:
-            best_clear = clr
-            best_pts = cand
+        return (
+            _pick_best_flip(
+                origin,
+                v_cur,
+                w,
+                eval_idxs,
+                clr_weight=0.5,
+                stub_weight=0.20 if stub_idx not in c_set else 0.0,
+                targets=use_targets,
+            ),
+            q,
+        )
 
-    return best_pts, q
+    c_idx = c_idxs[0]
+    origin = base[c_idx]
+    v_cur = _atom_outward_vec(mol, base, c_idx)
+    if float(np.linalg.norm(v_cur)) < 1e-5:
+        if stub_idx is not None and stub_idx != c_idx:
+            v_cur = base[c_idx] - base[stub_idx]
+        else:
+            v_cur = base[c_idx] - base.mean(axis=0)
+
+    return (
+        _pick_best_flip(
+            origin,
+            v_cur,
+            w,
+            eval_idxs,
+            stub_weight=0.25 if stub_idx != c_idx else 0.0,
+        ),
+        q,
+    )
 
 
 def _relax_2d_fragments(
@@ -359,7 +459,7 @@ def _relax_2d_fragments(
     cache_bbox: list[tuple[float, float, float, float]] = []
     for i, spec in enumerate(frag_specs):
         pts, q = _orient_fragment_coords(
-            spec["tpl"], spec["anchor_xy"], spec["theta"], spec["d"], lig_pts, l_bond
+            spec["tpl"], spec["anchor_xy"], spec["theta"], spec["d"], lig_pts
         )
         cache_pts.append(pts)
         cache_qs.append(q)
@@ -481,10 +581,10 @@ def _relax_2d_fragments(
                         )
 
                 new_pts_i, new_q_i = _orient_fragment_coords(
-                    frag_specs[i]["tpl"], anchors[i], tj, di, lig_pts, l_bond
+                    frag_specs[i]["tpl"], anchors[i], tj, di, lig_pts
                 )
                 new_pts_j, new_q_j = _orient_fragment_coords(
-                    frag_specs[j]["tpl"], anchors[j], ti, dj, lig_pts, l_bond
+                    frag_specs[j]["tpl"], anchors[j], ti, dj, lig_pts
                 )
                 new_bb_i = _frag_bbox(new_pts_i, i)
                 new_bb_j = _frag_bbox(new_pts_j, j)
@@ -553,7 +653,7 @@ def _relax_2d_fragments(
                     if dt == 0.0 and abs(cand_d - cur_d) < 1e-12:
                         continue
                     cand_pts, cand_q = _orient_fragment_coords(
-                        spec["tpl"], anchors[k], cand_th, cand_d, lig_pts, l_bond
+                        spec["tpl"], anchors[k], cand_th, cand_d, lig_pts
                     )
                     cand_bb = _frag_bbox(cand_pts, k)
                     cand_e = _elem_energy(k, cand_th, cand_d, cand_pts, cand_q, cand_bb)
@@ -692,6 +792,13 @@ def _layout_poseview_scene(
             protein_atom_name=primary["protein_atom_name"],
             target_bond_len=l_bond,
         )
+        if tpl["ring_indices"] is None:
+            resolved_list = [_resolve_template_contact_idx(tpl, r) for r in recs_sorted]
+            tpl["resolved_contacts"] = tuple(dict.fromkeys(resolved_list))
+            tpl["contact_targets"] = [
+                (ci, lig_pts[list(r["ligand_atom_indices"])].mean(axis=0))
+                for ci, r in zip(resolved_list, recs_sorted)
+            ]
 
         primary_xy = lig_pts[list(lig_idxs)].mean(axis=0)
         is_arom_group = gkey[5] == "arom"
@@ -783,22 +890,22 @@ def _layout_poseview_scene(
             spec["theta"],
             spec["d"],
             lig_pts,
-            l_bond,
         )
-        if (
-            len(spec["records"]) > 1
-            and spec["tpl"]["contact_idx"] is not None
-            and spec["tpl"]["anchor_heavy_idx"] is not None
-        ):
-            c_idx = spec["tpl"]["contact_idx"]
-            h_idx = spec["tpl"]["anchor_heavy_idx"]
-            if c_idx != h_idx and spec["tpl"]["mol"].GetAtomWithIdx(c_idx).GetAtomicNum() == 1:
-                v_h = spec["primary_xy"] - pts[h_idx]
-                vn = float(np.linalg.norm(v_h))
-                if vn > 1e-8:
-                    pts = pts.copy()
-                    pts[c_idx] = pts[h_idx] + l_bond * (v_h / vn)
-                    q_pos = pts[c_idx]
+        resolved = spec["tpl"].get("resolved_contacts")
+        orient_c = _collapse_same_site_contacts(spec["tpl"]["mol"], resolved) if resolved else ()
+        if len(spec["records"]) > 1 and len(orient_c) == 1:
+            c_idx = orient_c[0]
+            atom_c = spec["tpl"]["mol"].GetAtomWithIdx(c_idx)
+            if atom_c.GetAtomicNum() == 1:
+                nbrs = [nb.GetIdx() for nb in atom_c.GetNeighbors()]
+                if len(nbrs) == 1:
+                    h_idx = nbrs[0]
+                    v_h = spec["primary_xy"] - pts[h_idx]
+                    vn = float(np.linalg.norm(v_h))
+                    if vn > 1e-8:
+                        pts = pts.copy()
+                        pts[c_idx] = pts[h_idx] + l_bond * (v_h / vn)
+                        q_pos = pts[c_idx]
         spec["coords_2d"] = pts
         spec["prot_anchor_2d"] = q_pos
 
@@ -822,7 +929,11 @@ def _layout_poseview_scene(
                 rw_lig.AddBond(lig_a, h_idx, Chem.BondType.SINGLE)
                 remaining_hs[lig_a] -= 1
 
-                out_vec = spec["prot_anchor_2d"] - lig_pts[lig_a]
+                if spec["tpl"]["ring_indices"] is None:
+                    prot_target = spec["coords_2d"][_resolve_template_contact_idx(spec["tpl"], rec)]
+                else:
+                    prot_target = spec["prot_anchor_2d"]
+                out_vec = prot_target - lig_pts[lig_a]
                 nrm = float(np.linalg.norm(out_vec))
                 u = out_vec / nrm if nrm > 1e-8 else np.array([1.0, 0.0])
                 h_pos = lig_pts[lig_a] + l_bond * u
