@@ -117,7 +117,7 @@ AMINO_ACID_ALIASES = {
     "ASH": "ASP", "GLH": "GLU", "LYN": "LYS", "MSE": "MET",
 }
 
-#: Canonical 3-letter amino acid physicochemical groups for ``PLI.draw(style='circles')``.
+#: Canonical 3-letter amino acid physicochemical groups for ``PLI.draw(style='circles' | 'teardrops')``.
 RESIDUE_PROPERTY_GROUPS = {
     "ALA": "Hydrophobic", "VAL": "Hydrophobic", "LEU": "Hydrophobic",
     "ILE": "Hydrophobic", "MET": "Hydrophobic", "PHE": "Hydrophobic",
@@ -244,7 +244,7 @@ PLI_COLORS = _rgb_palette({
     "Clash": "crimson",
 })
 
-#: ``(fill_rgb, border_rgb)`` color pairs per residue property class for ``PLI.draw(style='circles')``.
+#: ``(fill_rgb, border_rgb)`` color pairs per residue property class for ``PLI.draw(style='circles' | 'teardrops')``.
 PLI_RESIDUE_COLORS = {
     k: (_rgb(fill), _rgb(border))
     for k, (fill, border) in {
@@ -258,7 +258,7 @@ PLI_RESIDUE_COLORS = {
     }.items()
 }
 
-#: Default connector and hydrophobic spline RGB palette for ``PLI.draw(style='circles')``.
+#: Default connector and hydrophobic spline RGB palette for ``PLI.draw(style='circles' | 'teardrops')``.
 PLI_CIRCLE_COLORS = _rgb_palette({
     "HBond": "#C026D3",           # magenta-violet
     "HBond_Donor": "#2563EB",     # royal blue
