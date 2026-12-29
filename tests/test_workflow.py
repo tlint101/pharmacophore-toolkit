@@ -150,6 +150,7 @@ def test_pli_multiligand_and_pharmacophore_indices(pli_series: PLI):
 
     assert pli_series.draw(mol=0, style="structures", dpi=100, show=False) is not None
     assert pli_series.draw(mol=0, style="circles", dpi=100, show=False) is not None
+    assert pli_series.draw(mol=0, style="teardrops", dpi=100, show=False) is not None
     assert pli_series.plot_barcode(dpi=100, show=False) is not None
 
     # Verify _to_pharmacophore() indices map to heavy atoms on a protonated ligand.
@@ -163,6 +164,48 @@ def test_pli_multiligand_and_pharmacophore_indices(pli_series: PLI):
         and all(0 <= i < n_atoms and pli_a1.ligand.GetAtomWithIdx(i).GetAtomicNum() > 1 for i in atom_indices)
         for _, atom_indices, *_ in feats
     )
+
+
+def test_pli_draw_pose_workflow(tmp_path: Path, pli_series: PLI):
+    # Single-ligand pose (by index and by name) renders cleanly and omits "(ref)".
+    fig_one = pli_series.draw_pose(mols=0, dpi=100, show=False)
+    assert fig_one is not None and len(fig_one.axes) == 1
+    leg_one = fig_one.axes[0].get_legend()
+    assert leg_one is not None
+    one_labels = [t.get_text() for t in leg_one.get_texts()]
+    assert pli_series.mol_names[0] in one_labels
+    assert not any(lbl.endswith("(ref)") for lbl in one_labels)
+    assert pli_series.draw_pose(mols=pli_series.mol_names[0], dpi=100, show=False) is not None
+
+    # Multi-ligand pose overlay with pocket cartoon, custom colors, savefig, and PyMOL .pml export.
+    out_png = tmp_path / "pose_overlay.png"
+    out_pml = tmp_path / "pose_overlay.pml"
+    fig = pli_series.draw_pose(
+        mols=[0, 1, 2],
+        ref=1,
+        x_rot=35.0,
+        y_rot=25.0,
+        cartoon=True,
+        cartoon_trans=0.8,
+        ligand_colors=["#FF0000", "#00FF00", "#0000FF"],
+        dpi=100,
+        show=False,
+        savefig=str(out_png),
+        pml_output=out_pml,
+    )
+    assert fig is not None and len(fig.axes) == 1
+    assert out_png.is_file() and out_png.stat().st_size > 0
+    assert out_pml.is_file() and out_pml.stat().st_size > 0
+
+    leg = fig.axes[0].get_legend()
+    assert leg is not None
+    assert any(t.get_text().endswith("(ref)") for t in leg.get_texts())
+    # ref=1 (second item in mols) receives the second color (#00FF00) and appears first in legend.
+    assert np.allclose(leg.get_lines()[0].get_color(), (0.0, 1.0, 0.0), atol=1e-3)
+
+    pml_text = out_pml.read_text()
+    assert "util.cnc" in pml_text and "distance " in pml_text and "set_view (" in pml_text
+    assert "_pocket_cartoon" in pml_text and "set cartoon_transparency, 0.80," in pml_text
 
 
 def test_cliffs_protein_pocket_workflow(cliffs_series: Cliffs):
@@ -236,7 +279,7 @@ def test_safety_invariants():
     assert np.allclose(mol_3d.GetConformer().GetPositions(), orig_coords)
 
 
-def test_invalid_inputs_raise_value_error():
+def test_invalid_inputs_raise_value_error(pli_series: PLI):
     mols = [_embed_3d("Oc1ccccc1", name="a"), _embed_3d("Nc1ccccc1", name="b")]
     for bad_act in (float("nan"), -5.0):
         bad_df = pd.DataFrame(
@@ -254,3 +297,20 @@ def test_invalid_inputs_raise_value_error():
         pharm.calc_pharm(mols[0], features={"Bad": ["[invalid_smarts"]})
     with pytest.raises(ValueError):
         pharm.add_feats(mols[0], substruct="[invalid_smarts", type="Donor")
+
+    with pytest.raises(ValueError):
+        pli_series.draw(mol=0, style="invalid_style", show=False)
+    with pytest.raises(ValueError):
+        pli_series.draw_pose(mols=[], show=False)
+    with pytest.raises(KeyError):
+        pli_series.draw_pose(mols="unknown_ligand_name", show=False)
+    with pytest.raises(ValueError):
+        pli_series.draw_pose(mols=[0, 1], ref=2, show=False)
+    with pytest.raises(ValueError):
+        pli_series.draw_pose(mols=[0, 1], ligand_colors=["red"], show=False)
+    with pytest.raises(ValueError):
+        pli_series.draw_pose(mols=0, cartoon=True, cartoon_trans=1.5, show=False)
+    with pytest.raises(ValueError):
+        pli_series.draw_pose(mols=0, pml_output="   ", show=False)
+    with pytest.raises(TypeError):
+        pli_series.draw_pose(mols=0, cartoon="yes", show=False)
