@@ -116,6 +116,32 @@ the [RDKit blog](https://greglandrum.github.io/rdkit-blog/posts/2020-01-03-simil
     </figcaption>
 </figure>
 
+### Protein-Ligand Interaction Diagrams
+
+Generate 2D protein-ligand interactions in different styles:
+<table>
+  <tr>
+    <td align="center">
+      <img src="img/pli_structures.png" width="380" alt="Structures style"><br>
+      <sub><b>Structures</b> — <code>PLI.draw(style="structures")</code></sub>
+    </td>
+    <td align="center">
+      <img src="img/pli_circles.png" width="380" alt="Circles style"><br>
+      <sub><b>Circles</b> — <code>PLI.draw(style="circles")</code></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="img/pli_teardrops.png" width="380" alt="Teardrops style"><br>
+      <sub><b>Teardrops</b> — <code>PLI.draw(style="teardrops")</code></sub>
+    </td>
+    <td align="center">
+      <img src="img/pli_pose.png" width="380" alt="2.5D binding-site pose figure"><br>
+      <sub><b>2.5 Binding Pose</b> — <code>PLI.draw_pose()</code></sub>
+    </td>
+  </tr>
+</table>
+
 ### Volumetric 3D Cliffs
 
 Volumetric 3D Cliffs can also be rendered. Unlike the examples above, the volumetric cliffs take into account the 
