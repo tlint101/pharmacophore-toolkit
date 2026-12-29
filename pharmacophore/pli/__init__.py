@@ -30,6 +30,7 @@ from pharmacophore.pli.detect import (
     _records_to_pharmacophore,
 )
 from pharmacophore.pli.export_3d import _output_pli, _view_pli
+from pharmacophore.pli.overlay import _draw_overlay_diagram
 from pharmacophore.pli.io import (
     _build_heavy_atom_map,
     _build_pocket_summary_df,
@@ -717,9 +718,11 @@ class PLI:
             0-based index or molecule name specifying which loaded ligand to draw. Defaults to ``0``.
         :param style: str
             2D diagram rendering style: ``'structures'`` (default, 2D chemical residue fragments and
-            hydrophobic contour splines) or ``'circles'`` (physicochemical-colored residue circles for
+            hydrophobic contour splines), ``'circles'`` (physicochemical-colored residue circles for
             directed interactions, directional connectors, and hydrophobic contour splines with residue
-            labels for hydrophobic-only contacts).
+            labels for hydrophobic-only contacts), or ``'teardrops'`` (same schematic layout as
+            ``'circles'``, rendering amino acid badges as ligand-facing teardrops while keeping water
+            and metal badges as circles).
         :param show_chain: Union[bool, str]
             Whether to append the PDB chain ID to residue labels (e.g., 'Phe97A' or 'ASP / 155A'). Can be
             True (default), False, or 'auto' (shows chain IDs only when multiple chains contact the ligand).
@@ -730,15 +733,16 @@ class PLI:
             HBond color.
         :param legend: bool
             Whether to render a compact upper-right legend of present interaction types (and residue classes
-            when ``style='circles'``). Defaults to True.
+            when ``style`` is ``'circles'`` or ``'teardrops'``). Defaults to True.
         :param black_and_white: bool
             If True, render chemical atoms/labels in black & white while preserving interaction colors. Defaults to False.
         :param color: Optional[dict]
             Optional dictionary overriding default palette entries by interaction type (e.g.,
-            ``{'HBond': '#1D4ED8'}``) or, when ``style='circles'``, residue property category (``'Hydrophobic'``,
-            ``'Polar'``, ``'Charged_Pos'``, ``'Charged_Neg'``, ``'Glycine'``, ``'Water'``, ``'Metal'``). To override
-            hydrophobic or metal circles and interactions independently in ``style='circles'``, use
-            ``'Hydrophobic_Residue'``, ``'Hydrophobic_Contact'``, ``'Metal_Residue'``, or ``'Metal_Coordination'``.
+            ``{'HBond': '#1D4ED8'}``) or, when ``style`` is ``'circles'`` or ``'teardrops'``, residue property
+            category (``'Hydrophobic'``, ``'Polar'``, ``'Charged_Pos'``, ``'Charged_Neg'``, ``'Glycine'``,
+            ``'Water'``, ``'Metal'``). To override hydrophobic or metal badges and interactions independently in
+            ``'circles'`` or ``'teardrops'``, use ``'Hydrophobic_Residue'``, ``'Hydrophobic_Contact'``,
+            ``'Metal_Residue'``, or ``'Metal_Coordination'``.
         :param dpi: int
             Output resolution in dots per inch applied to interactive/returned Matplotlib figures and saved
             raster outputs. Embedded RDKit 2D chemistry is dynamically supersampled to match this DPI.
@@ -747,9 +751,10 @@ class PLI:
             If True (default), calls plt.show() for inline display and returns None. If False, returns the
             Matplotlib Figure object.
         :param figsize: Optional[tuple[float, float]]
-            Optional Matplotlib figure size ``(width, height)`` in inches, applied identically across both
-            ``'structures'`` and ``'circles'`` styles and preserved on display and export. Defaults to
-            ``(7.5, 6.0)``. Pass ``figsize`` and ``savefig`` as keyword arguments to avoid positional ambiguity.
+            Optional Matplotlib figure size ``(width, height)`` in inches, applied identically across
+            ``'structures'``, ``'circles'``, and ``'teardrops'`` styles and preserved on display and export.
+            Defaults to ``(7.5, 6.0)``. Pass ``figsize`` and ``savefig`` as keyword arguments to avoid
+            positional ambiguity.
         :param savefig: Optional[str]
             Optional output file path (.png, .svg, or any Matplotlib-supported vector/raster format). Pass as a
             keyword argument alongside ``figsize``.
@@ -761,9 +766,9 @@ class PLI:
         :return: Optional[matplotlib.figure.Figure]
             Returns the Matplotlib Figure when show=False, otherwise None.
         """
-        if not isinstance(style, str) or style.strip().lower() not in ("structures", "circles"):
+        if not isinstance(style, str) or style.strip().lower() not in ("structures", "circles", "teardrops"):
             raise ValueError(
-                f"Invalid style={style!r}. Expected 'structures' or 'circles'."
+                f"Invalid style={style!r}. Expected 'structures', 'circles', or 'teardrops'."
             )
         style_norm = style.strip().lower()
 
@@ -785,7 +790,7 @@ class PLI:
 
             include_chain = _resolve_show_chain(show_chain, (r.get("chain", "") for r in draw_records))
 
-            if style_norm == "circles":
+            if style_norm in ("circles", "teardrops"):
                 return self._draw_circle_diagram(
                     draw_records=draw_records,
                     include_chain=include_chain,
@@ -798,6 +803,7 @@ class PLI:
                     show=show,
                     savefig=savefig,
                     figsize=plot_figsize,
+                    teardrop=(style_norm == "teardrops"),
                 )
 
             return _draw_structures_diagram(
@@ -818,6 +824,116 @@ class PLI:
             if prev_idx >= 0:
                 self._select_ligand(prev_idx)
 
+    def draw_pose(
+        self,
+        mols: Optional[Union[int, str, Sequence[Union[int, str]]]] = None,
+        ref: Optional[Union[int, str]] = None,
+        show_chain: Union[bool, str] = "auto",
+        show_distances: bool = True,
+        split_hbonds: bool = False,
+        legend: bool = True,
+        x_rot: float = 35.0,
+        y_rot: float = 0.0,
+        cartoon: bool = False,
+        cartoon_trans: float = 0.8,
+        cartoon_color: Optional[Union[str, tuple]] = None,
+        ligand_colors: Optional[Sequence[Union[str, tuple]]] = None,
+        color: Optional[dict] = None,
+        dpi: int = 300,
+        show: bool = True,
+        figsize: Optional[tuple[float, float]] = None,
+        savefig: Optional[str] = None,
+        pml_output: Optional[Union[str, os.PathLike]] = None,
+        **detect_kwargs,
+    ):
+        """
+        Render a 2.5D depth-sorted binding-site stick pose figure for one or multiple overlaid ligands.
+
+        Ligand(s) and contacting receptor sidechains (gray carbons with CPK heteroatoms) are projected
+        from their 3D coordinates onto an automatic PCA camera plane centered on the ligand(s) and
+        rotated by ``x_rot`` / ``y_rot``, depth-sorted back-to-front with depth fog and thickness
+        cueing, and annotated with reference-ligand interactions (weighted by ``k/N`` conservation when
+        overlaying multiple ligands).
+
+        :param mols: Optional[Union[int, str, Sequence[Union[int, str]]]]
+            0-based index, molecule name, sequence of indices/names, or ``None`` (default: draw all
+            loaded ligands). Pass a single index/name (e.g. ``mol=0``) for a single-ligand pose figure,
+            or a list (e.g. ``mol=[0, 1, 18]``) to overlay multiple ligands in the same binding site.
+        :param ref: Optional[Union[int, str]]
+            Reference ligand (0-based index or molecule name) drawn thickest with its contacts highlighted
+            when overlaying multiple ligands. Defaults to the first ligand in ``mol``.
+        :param show_chain: Union[bool, str]
+            Whether to append chain IDs to residue labels (``'auto'`` default, ``True``, or ``False``).
+        :param show_distances: bool
+            Whether to annotate non-hydrophobic contacts with distance (``'3.1 Å'`` for one ligand, or
+            ``'3.1 · 3/3'`` when overlaying multiple ligands). Defaults to ``True``.
+        :param split_hbonds: bool
+            If ``True``, color ``HBond_Donor`` and ``HBond_Acceptor`` contacts separately. Defaults to ``False``.
+        :param legend: bool
+            Whether to draw the upper-right boxed legend matching ``PLI.draw()`` styles. Defaults to ``True``.
+        :param x_rot: float
+            Rotation in degrees around the horizontal camera X-axis after PCA alignment (positive leans the
+            top away from the viewer for 2.5D depth). Defaults to ``35.0``.
+        :param y_rot: float
+            Rotation in degrees around the vertical camera Y-axis (left/right spin around the ligand(s)).
+            Defaults to ``0.0``.
+        :param cartoon: bool
+            If ``True``, render a translucent pocket-local smooth ``Cα`` backbone tube behind/around the
+            binding site (and emit matching PyMOL pocket cartoon styling when ``pml_output`` is set).
+            Defaults to ``False``.
+        :param cartoon_trans: float
+            PyMOL-style cartoon transparency in ``[0.0, 1.0]`` (``0.0`` = opaque, ``1.0`` = invisible).
+            Defaults to ``0.8`` (80% transparent / 20% visible) to keep the binding pocket uncluttered.
+        :param cartoon_color: Optional[Union[str, tuple]]
+            Optional color (name, hex string, or RGB tuple) for the pocket backbone cartoon. Defaults to
+            ``None`` (uses the contacting-residue carbon slate gray).
+        :param ligand_colors: Optional[Sequence[Union[str, tuple]]]
+            Optional sequence of carbon colors (hex strings, color names, or RGB tuples) paired in the order
+            of ``mol`` (or loaded ligand order when ``mol=None``).
+        :param color: Optional[dict]
+            Optional dictionary overriding default ``PLI_COLORS`` interaction line colors.
+        :param dpi: int
+            Output resolution in dots per inch. Defaults to ``300``.
+        :param show: bool
+            If ``True`` (default), calls ``plt.show()`` and returns ``None``. If ``False``, returns the
+            Matplotlib ``Figure``.
+        :param figsize: Optional[tuple[float, float]]
+            Optional Matplotlib figure size ``(width, height)`` in inches. Defaults to ``(7.5, 6.0)``.
+        :param savefig: Optional[str]
+            Optional output file path (``.png``, ``.svg``, ``.pdf``, etc.).
+        :param pml_output: Optional[Union[str, os.PathLike]]
+            Optional path to write a drag-and-drop PyMOL ``.pml`` script selecting/styling contacting pocket
+            residues (gray carbons + CPK heteroatoms), drawing reference interaction dashes, and aligning the
+            PyMOL camera view to match the figure.
+        :param detect_kwargs: dict
+            Optional keyword arguments forwarded to ``PLI._detect()`` (e.g., ``include_hydrophobic=False``,
+            ``hbond_dist=3.2``).
+        :return: Optional[matplotlib.figure.Figure]
+            Returns the Matplotlib ``Figure`` when ``show=False``, otherwise ``None``.
+        """
+        return _draw_overlay_diagram(
+            self,
+            mol=mols,
+            ref=ref,
+            show_chain=show_chain,
+            show_distances=show_distances,
+            split_hbonds=split_hbonds,
+            legend=legend,
+            x_rot=x_rot,
+            y_rot=y_rot,
+            cartoon=cartoon,
+            cartoon_trans=cartoon_trans,
+            cartoon_color=cartoon_color,
+            ligand_colors=ligand_colors,
+            color=color,
+            dpi=dpi,
+            show=show,
+            figsize=figsize,
+            savefig=savefig,
+            pml_output=pml_output,
+            **detect_kwargs,
+        )
+
     def _draw_circle_diagram(
         self,
         draw_records: list[dict],
@@ -831,8 +947,9 @@ class PLI:
         show: bool,
         savefig: Optional[str],
         figsize: Optional[tuple[float, float]],
+        teardrop: bool = False,
     ):
-        """Render the schematic residue-circle 2D interaction diagram (``style='circles'``)."""
+        """Render the schematic 2D residue-badge interaction diagram (``style='circles'`` or ``'teardrops'``)."""
         return _draw_circle_diagram(
             self,
             draw_records=draw_records,
@@ -846,6 +963,7 @@ class PLI:
             show=show,
             savefig=savefig,
             figsize=figsize,
+            teardrop=teardrop,
         )
 
     def _layout_circle_scene(
@@ -853,13 +971,15 @@ class PLI:
         include_chain: bool = True,
         black_and_white: bool = False,
         records: Optional[list[dict]] = None,
+        teardrop: bool = False,
     ) -> dict:
-        """Compute the 2D residue-circle scene layout for ``style='circles'``."""
+        """Compute the 2D residue-badge scene layout for ``style='circles'`` or ``style='teardrops'``."""
         return _layout_circle_scene(
             self,
             include_chain=include_chain,
             black_and_white=black_and_white,
             records=records,
+            teardrop=teardrop,
         )
 
     def _layout_poseview_scene(

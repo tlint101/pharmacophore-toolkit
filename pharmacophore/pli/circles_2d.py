@@ -1,6 +1,6 @@
 """
-2D schematic residue-circle diagram layout, relaxation, palette resolution, and rendering
-(``style='circles'``) for :mod:`pharmacophore.pli`.
+2D schematic residue-circle and residue-teardrop diagram layout, relaxation, palette resolution,
+and rendering (``style='circles'`` and ``style='teardrops'``) for :mod:`pharmacophore.pli`.
 """
 
 import math
@@ -8,6 +8,7 @@ from typing import Optional, Union
 
 from matplotlib.lines import Line2D
 import matplotlib.patches as patches
+from matplotlib.path import Path as MplPath
 import numpy as np
 from rdkit import Chem
 from rdkit.Chem import rdDepictor
@@ -32,6 +33,7 @@ from pharmacophore.pli.render_2d import (
     _draw_arrow,
     _draw_hydrophobic_patches,
     _expand_bounds_for_hydro_labels,
+    _expand_bounds_for_upper_right_legend,
     _finalize_matplotlib_figure,
     _pad_bounds_to_aspect,
     _patch_hydro_label_bounds,
@@ -53,26 +55,172 @@ _CIRCLE_EXPLICIT_CONN_KEYS: dict[str, str] = {
     "Metal_Coordination": "Metal",
 }
 
+# Teardrop geometry
+_TEARDROP_TIP_RATIO = 1.30
+_TEARDROP_TANGENT_ALPHA = math.acos(1.0 / _TEARDROP_TIP_RATIO)
+_BADGE_BORDER_LW = 1.55
+
+
+def _badge_outer_radius(spec: dict) -> float:
+    """Return effective outer radius (accounting for teardrop tip protrusion when enabled)."""
+    return float(spec["radius"]) * (_TEARDROP_TIP_RATIO if spec.get("is_teardrop", False) else 1.0)
+
+
+def _teardrop_tip(center: tuple[float, float], radius: float, tip_angle: float) -> np.ndarray:
+    """Return the ``(x, y)`` tip vertex at distance ``1.30 * radius`` from ``center`` along ``tip_angle``."""
+    return np.asarray(center, dtype=float) + (_TEARDROP_TIP_RATIO * radius) * np.array(
+        [math.cos(tip_angle), math.sin(tip_angle)], dtype=float
+    )
+
+
+def _teardrop_vertices(
+    center: tuple[float, float], radius: float, tip_angle: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(tip, p1, p2)`` where ``p1`` and ``p2`` are the exact circle tangent points."""
+    c = np.asarray(center, dtype=float)
+    tip = _teardrop_tip(center, radius, tip_angle)
+    a1 = tip_angle + _TEARDROP_TANGENT_ALPHA
+    a2 = tip_angle - _TEARDROP_TANGENT_ALPHA
+    p1 = c + radius * np.array([math.cos(a1), math.sin(a1)], dtype=float)
+    p2 = c + radius * np.array([math.cos(a2), math.sin(a2)], dtype=float)
+    return tip, p1, p2
+
+
+def _build_teardrop_path(
+    center: tuple[float, float], radius: float, tip_angle: float
+) -> MplPath:
+    """Build a closed teardrop ``Path``: circular body of ``radius`` with tangent edges to a pointed tip."""
+    c = np.asarray(center, dtype=float)
+    tip = _teardrop_tip(center, radius, tip_angle)
+    t1_deg = math.degrees(tip_angle + _TEARDROP_TANGENT_ALPHA)
+    t2_deg = math.degrees(tip_angle + 2.0 * math.pi - _TEARDROP_TANGENT_ALPHA)
+    arc = MplPath.arc(t1_deg, t2_deg)
+    arc_verts = c + radius * arc.vertices
+    verts = np.vstack([tip, arc_verts, tip])
+    codes = np.concatenate(
+        [
+            np.array([MplPath.MOVETO, MplPath.LINETO], dtype=MplPath.code_type),
+            arc.codes[1:],
+            np.array([MplPath.CLOSEPOLY], dtype=MplPath.code_type),
+        ]
+    )
+    return MplPath(verts, codes)
+
+
+def _badge_boundary_dist(
+    center: tuple[float, float],
+    radius: float,
+    is_teardrop: bool,
+    tip_angle: float,
+    ray_origin: np.ndarray,
+    ray_dir: np.ndarray,
+) -> float:
+    """
+    Compute the exact distance along unit ``ray_dir`` from ``ray_origin`` to the outer boundary of a
+    circle or convex teardrop badge.
+    """
+    c = np.asarray(center, dtype=float)
+    origin = np.asarray(ray_origin, dtype=float)
+    oc = origin - c
+    b_proj = float(np.dot(oc, ray_dir))
+    c_term = float(np.dot(oc, oc)) - radius * radius
+    disc = b_proj * b_proj - c_term
+    t_best = max(0.0, -b_proj + math.sqrt(disc)) if disc >= 0.0 else 0.0
+
+    if not is_teardrop:
+        return t_best
+
+    tip, p1, p2 = _teardrop_vertices(center, radius, tip_angle)
+    rx, ry = float(ray_dir[0]), float(ray_dir[1])
+    ox, oy = float(origin[0]), float(origin[1])
+    for seg_a, seg_b in ((tip, p1), (tip, p2)):
+        sx = float(seg_b[0] - seg_a[0])
+        sy = float(seg_b[1] - seg_a[1])
+        det = sx * ry - sy * rx
+        if abs(det) <= 1e-12:
+            continue
+        rhs_x = float(seg_a[0]) - ox
+        rhs_y = float(seg_a[1]) - oy
+        t_val = (sx * rhs_y - sy * rhs_x) / det
+        s_val = (rx * rhs_y - ry * rhs_x) / det
+        if -1e-9 <= s_val <= 1.0 + 1e-9 and t_val > t_best:
+            t_best = t_val
+    return t_best
+
+
+def _badge_bbox(circ: dict) -> tuple[float, float, float, float]:
+    """Return data-coordinate bounding box ``(x0, x1, y0, y1)`` enclosing a circle or teardrop badge."""
+    cx, cy = circ["center"]
+    rb = circ["radius"]
+    x0, x1, y0, y1 = cx - rb, cx + rb, cy - rb, cy + rb
+    if circ["is_teardrop"]:
+        tip = _teardrop_tip((cx, cy), rb, circ["tip_angle"])
+        x0 = min(x0, float(tip[0]))
+        x1 = max(x1, float(tip[0]))
+        y0 = min(y0, float(tip[1]))
+        y1 = max(y1, float(tip[1]))
+    return x0, x1, y0, y1
+
 
 def _compute_circle_label_fontsize(label: str, diam_pt: float) -> float:
-    """Scale bold residue-circle label fontsize to target ~65–75% circle width fill."""
+    """Estimate initial bold badge label fontsize from badge diameter (refined to rendered bounds at draw time)."""
     lines = label.split("\n")
     n_lines = max(len(lines), 1)
     max_chars = max((len(line) for line in lines), default=3)
-    f_width = (0.70 * float(diam_pt)) / max(max_chars * 0.72, 1.0)
-    f_height = (0.54 * float(diam_pt)) / (2.20 if n_lines >= 2 else 1.15)
-    return float(np.clip(min(f_width, f_height), 5.0, 14.0))
+    f_width = (0.70 * float(diam_pt)) / max(max_chars * 0.78, 1.0)
+    f_height = (0.54 * float(diam_pt)) / (2.25 if n_lines >= 2 else 1.15)
+    return float(np.clip(min(f_width, f_height), 2.5, 14.0))
+
+
+def _fit_badge_labels_in_canvas(
+    fig,
+    ax,
+    badge_texts: list[tuple],
+    pt_per_data: float,
+    border_lw: float = _BADGE_BORDER_LW,
+) -> None:
+    """
+    Measure rendered Matplotlib badge labels and shrink any oversized fontsize so all four text
+    bounding-box corners stay strictly inside each badge's inner circular border (encapsulated
+    for both ``style='circles'`` and ``style='teardrops'``).
+    """
+    get_renderer = getattr(fig.canvas, "get_renderer", None)
+    if not badge_texts or get_renderer is None:
+        return
+
+    ax.apply_aspect()
+    renderer = get_renderer()
+    inv = ax.transData.inverted()
+    inner_pad_data = (0.5 * border_lw + 0.75) / max(float(pt_per_data), 1e-6)
+    for _ in range(2):
+        resized = False
+        for text_obj, cx, cy, r_badge in badge_texts:
+            bbox = text_obj.get_window_extent(renderer=renderer)
+            corners = inv.transform(
+                [[bbox.x0, bbox.y0], [bbox.x1, bbox.y0], [bbox.x1, bbox.y1], [bbox.x0, bbox.y1]]
+            )
+            max_r = max(math.hypot(float(x) - cx, float(y) - cy) for x, y in corners)
+            target_r = max(min(0.94 * r_badge, r_badge - inner_pad_data), 0.5 * r_badge)
+            if max_r > target_r and max_r > 1e-6:
+                cur_fs = float(text_obj.get_fontsize())
+                new_fs = max(cur_fs * (target_r / max_r) * 0.98, 2.0)
+                if new_fs < cur_fs - 1e-3:
+                    text_obj.set_fontsize(new_fs)
+                    resized = True
+        if not resized:
+            break
 
 
 def _resolve_circle_palettes(
     color: Optional[dict],
 ) -> tuple[dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]], dict[str, tuple[float, float, float]]]:
     """
-    Resolve residue circle ``(fill, border)`` RGB pairs and interaction connector RGB tuples for
-    ``PLI.draw(style='circles')``, supporting overrides for both residue-property and interaction keys.
-    Bare ``'Hydrophobic'`` / ``'Metal'`` keys update both residue circles and interactions for
-    backward compatibility, while explicit ``'Hydrophobic_Residue'`` / ``'Hydrophobic_Contact'``
-    and ``'Metal_Residue'`` / ``'Metal_Coordination'`` keys override each independently.
+    Resolve residue badge ``(fill, border)`` RGB pairs and interaction connector RGB tuples for
+    ``PLI.draw(style='circles' | 'teardrops')``, supporting overrides for both residue-property and
+    interaction keys. Bare ``'Hydrophobic'`` / ``'Metal'`` keys update both residue badges and
+    interactions for backward compatibility, while explicit ``'Hydrophobic_Residue'`` /
+    ``'Hydrophobic_Contact'`` and ``'Metal_Residue'`` / ``'Metal_Coordination'`` keys override each
+    independently.
     """
     res_palette: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {
         k: (tuple(float(c) for c in v[0]), tuple(float(c) for c in v[1]))
@@ -128,7 +276,7 @@ def _classify_residue_property(
     is_water: bool,
     is_metal: bool,
 ) -> str:
-    """Classify a pocket residue into its physicochemical badge category for ``style='circles'``."""
+    """Classify a pocket residue into its physicochemical badge category for ``style='circles' | 'teardrops'``."""
     raw_pdb = (pdb_res_name or "").strip().upper()
     canon = (res_name or "").strip().upper()
     if is_water or raw_pdb in WATER_RESIDUES or canon in WATER_RESIDUES:
@@ -151,7 +299,7 @@ def _format_circle_label(
     is_water: bool,
     is_metal: bool,
 ) -> str:
-    """Format centered badge text for ``style='circles'`` (two-line residue/number, H₂O, or metal symbol)."""
+    """Format centered badge text for ``style='circles' | 'teardrops'`` (two-line residue/number, H₂O, or metal symbol)."""
     if is_water or res_name.strip().upper() in WATER_RESIDUES:
         return "H₂O"
     if is_metal or res_name.strip().upper() in METAL_RESIDUES:
@@ -202,6 +350,7 @@ def _relax_2d_circles(
         dtype=float,
     )
     radii_arr = np.array([float(spec["radius"]) for spec in circle_specs], dtype=float)
+    lig_radii_arr = np.array([_badge_outer_radius(spec) for spec in circle_specs], dtype=float)
     targs_list = [spec["conn_targets"] for spec in circle_specs]
     req_seg_arr = radii_arr + 0.30 * l_bond
 
@@ -220,7 +369,7 @@ def _relax_2d_circles(
             d_atom = float("inf")
         d_bond = _point_to_segs_min_dist_packed(c_i, b0_arr, ab_arr, ab2_arr) if len(b0_arr) else d_atom
         d_lig = min(d_bond, d_atom)
-        req_lig = radii_arr[i] + 0.70 * l_bond
+        req_lig = lig_radii_arr[i] + 0.70 * l_bond
         if d_lig < req_lig:
             pen = (req_lig - d_lig) * inv_scale
             energy += 45.0 * pen * pen
@@ -425,8 +574,7 @@ def _relax_2d_circles(
         moved = False
         for i in range(n_circ):
             c_i = centers_arr[i]
-            r_i = radii_arr[i]
-            req_atom = r_i + 0.42 * l_bond
+            req_atom = lig_radii_arr[i] + 0.42 * l_bond
             if len(lig_pts_arr):
                 diffs = c_i - lig_pts_arr
                 dists = np.hypot(diffs[:, 0], diffs[:, 1])
@@ -477,7 +625,7 @@ def _build_circle_legend_handles(
     res_palette: dict,
     conn_palette: dict,
 ) -> list[Line2D]:
-    """Build ordered Matplotlib legend handles for present residue classes and interactions in ``style='circles'``."""
+    """Build ordered Matplotlib legend handles for present residue classes and interactions in ``style='circles' | 'teardrops'``."""
     res_order = [
         ("Hydrophobic", "Hydrophobic"),
         ("Polar", "Polar"),
@@ -560,7 +708,7 @@ def _draw_circle_legend(
     ax,
     handles: list[Line2D],
 ) -> None:
-    """Render a compact upper-right vertical legend matching ``style='structures'`` for ``PLI.draw(style='circles')``."""
+    """Render a compact upper-right vertical legend matching ``style='structures'`` for ``PLI.draw(style='circles' | 'teardrops')``."""
     if handles:
         leg = ax.legend(
             handles=handles,
@@ -580,10 +728,12 @@ def _layout_circle_scene(
     include_chain: bool = True,
     black_and_white: bool = False,
     records: Optional[list[dict]] = None,
+    teardrop: bool = False,
 ) -> dict:
     """
     Render the heavy-atom ligand on a transparent Cairo canvas, deduplicate interacting residues to
-    one circle per residue, and compute a collision- and crossing-minimized 2D circle layout.
+    one badge (circle or amino acid teardrop) per residue, and compute a collision- and
+    crossing-minimized 2D schematic layout.
     """
     if pli.interactions_df is None:
         pli._detect()
@@ -662,15 +812,14 @@ def _layout_circle_scene(
         chain_id, res_num, ins_code, res_name = ukey
         pmeta = pocket_lookup.get((chain_id, res_num, ins_code, res_name), {})
         pdb_res_name = pmeta.get("pdb_residue_name", res_name)
-        is_water = bool(pmeta.get("is_water", res_name in WATER_RESIDUES))
-        is_metal = bool(pmeta.get("is_metal", res_name in METAL_RESIDUES))
-
         prop_group = _classify_residue_property(
             res_name=res_name,
             pdb_res_name=pdb_res_name,
-            is_water=is_water,
-            is_metal=is_metal,
+            is_water=bool(pmeta.get("is_water", False)),
+            is_metal=bool(pmeta.get("is_metal", False)),
         )
+        is_water = prop_group == "Water"
+        is_metal = prop_group == "Metal"
         label_text = _format_circle_label(
             res_name=res_name,
             res_num=res_num,
@@ -740,6 +889,7 @@ def _layout_circle_scene(
                 "property_group": prop_group,
                 "label": label_text,
                 "radius": r_badge,
+                "is_teardrop": bool(teardrop and not (is_water or is_metal)),
                 "anchor_px": anchor_px,
                 "theta_pref": theta_0,
                 "theta": theta_0,
@@ -775,7 +925,7 @@ def _layout_circle_scene(
             d_atom = float(np.linalg.norm(lig_pts_px - c_cand, axis=1).min())
             d_lig = min(d_bond, d_atom)
 
-            req_lig = r_b + 0.70 * bond_px
+            req_lig = _badge_outer_radius(spec) + 0.70 * bond_px
             score = min(d_lig, req_lig + 0.6 * bond_px)
             if d_lig < req_lig:
                 score -= 25.0 * ((req_lig - d_lig) ** 2) / max(bond_px, 1.0)
@@ -833,11 +983,20 @@ def _layout_circle_scene(
     connectors_out: list[dict] = []
     for c_idx, spec in enumerate(raw_specs):
         cx, cy = float(spec["center"][0]), float(spec["center"][1])
+        v_tip = spec["anchor_px"] - spec["center"]
+        v_tip_norm = float(np.linalg.norm(v_tip))
+        tip_angle = (
+            float(math.atan2(v_tip[1], v_tip[0]))
+            if v_tip_norm > 1e-6
+            else float(spec["theta"] + math.pi)
+        )
         circles_out.append(
             {
                 "ukey": spec["ukey"],
                 "center": (cx, cy),
                 "radius": spec["radius"],
+                "is_teardrop": spec["is_teardrop"],
+                "tip_angle": tip_angle,
                 "label": spec["label"],
                 "property_group": spec["property_group"],
             }
@@ -879,7 +1038,6 @@ def _layout_circle_scene(
                 {
                     "circle_idx": c_idx,
                     "circle_center": (cx, cy),
-                    "circle_radius": spec["radius"],
                     "interaction_type": itype,
                     "is_backbone": bool(rec["is_backbone"]),
                     "lig_idxs": l_idxs,
@@ -911,8 +1069,23 @@ def _layout_circle_scene(
         vec = p1 - p0
         seg_len = float(np.linalg.norm(vec))
         if seg_len > 1e-6:
-            p1_rim = p1 - min(c["circle_radius"], 0.8 * seg_len) * (vec / seg_len)
+            circ = circles_out[c["circle_idx"]]
+            u = vec / seg_len
+            rim_d = _badge_boundary_dist(
+                circ["center"],
+                circ["radius"],
+                circ["is_teardrop"],
+                circ["tip_angle"],
+                p1,
+                -u,
+            )
+            p1_rim = p1 - min(rim_d, 0.8 * seg_len) * u
             spline_connectors.append({"lig_point": tuple(p0), "prot_point": tuple(p1_rim)})
+
+    spline_obstacles = [
+        {"center": c["center"], "radius": _badge_outer_radius(c)}
+        for c in circles_out
+    ]
 
     hydrophobic_patches = _build_hydrophobic_splines_and_labels(
         records=hydro_only_records,
@@ -925,7 +1098,7 @@ def _layout_circle_scene(
         bond_px=bond_px,
         canvas_size=(lig_w, lig_h),
         include_chain=include_chain,
-        circle_obstacles=circles_out,
+        circle_obstacles=spline_obstacles,
     )
 
     lig_margin = 0.85 * bond_px
@@ -934,12 +1107,11 @@ def _layout_circle_scene(
     y_lo = float(lig_pts_px[:, 1].min()) - lig_margin
     y_hi = float(lig_pts_px[:, 1].max()) + lig_margin
     for circ in circles_out:
-        cx, cy = circ["center"]
-        rb = circ["radius"]
-        x_lo = min(x_lo, cx - rb)
-        x_hi = max(x_hi, cx + rb)
-        y_lo = min(y_lo, cy - rb)
-        y_hi = max(y_hi, cy + rb)
+        bx0, bx1, by0, by1 = _badge_bbox(circ)
+        x_lo = min(x_lo, bx0)
+        x_hi = max(x_hi, bx1)
+        y_lo = min(y_lo, by0)
+        y_hi = max(y_hi, by1)
     for patch_info in hydrophobic_patches:
         for arc_pts in patch_info["arcs"]:
             if len(arc_pts) < 2:
@@ -993,8 +1165,9 @@ def _draw_circle_diagram(
     show: bool,
     savefig: Optional[str],
     figsize: Optional[tuple[float, float]],
+    teardrop: bool = False,
 ):
-    """Render the schematic residue-circle 2D interaction diagram (``style='circles'``)."""
+    """Render the schematic 2D residue-badge interaction diagram (``style='circles'`` or ``'teardrops'``)."""
     plot_figsize = (
         DEFAULT_PLI_FIGSIZE
         if figsize is None
@@ -1008,6 +1181,7 @@ def _draw_circle_diagram(
         include_chain=include_chain,
         black_and_white=black_and_white,
         records=draw_records,
+        teardrop=teardrop,
     )
 
     lig_w, lig_h = scene["canvas_size"]
@@ -1080,16 +1254,9 @@ def _draw_circle_diagram(
 
     # Expand bounds cleanly if upper-right vertical legend would overlap circles, splines, labels, or ligand
     if legend_handles:
-        n_leg = len(legend_handles)
-        max_chars = max(len(h.get_label()) for h in legend_handles)
-        leg_w_in = 0.72 + 0.065 * max_chars
-        leg_h_in = 0.19 * n_leg + 0.28
-
-        obs_boxes: list[tuple[float, float, float, float]] = []
-        for circ in scene["circles"]:
-            cx, cy = circ["center"]
-            rb = circ["radius"]
-            obs_boxes.append((cx - rb, cx + rb, cy - rb, cy + rb))
+        obs_boxes: list[tuple[float, float, float, float]] = [
+            _badge_bbox(circ) for circ in scene["circles"]
+        ]
         atom_pad = 0.50 * bond_px
         for ax_px, ay_px in scene["atom_pixels"].values():
             obs_boxes.append((ax_px - atom_pad, ax_px + atom_pad, ay_px - atom_pad, ay_px + atom_pad))
@@ -1110,41 +1277,18 @@ def _draw_circle_diagram(
                 )
             obs_boxes.append(_patch_hydro_label_bounds(patch_info, obs_px_per_pt))
 
-        init_x0, init_x1, init_y0, init_y1 = _pad_bounds_to_aspect(
-            x_min, x_max, y_min, y_max, target_aspect
+        x_min, x_max, y_min, y_max = _expand_bounds_for_upper_right_legend(
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            legend_handles,
+            obs_boxes,
+            ax_w_in,
+            ax_h_in,
+            0.28 * bond_px,
+            y_down=True,
         )
-        init_span_w = max(init_x1 - init_x0, 1e-6)
-        init_span_h = max(init_y1 - init_y0, 1e-6)
-        max_x_cap = init_x1 + 0.65 * init_span_w
-        min_y_cap = init_y0 - 0.65 * init_span_h
-
-        if leg_w_in < 0.55 * ax_w_in and leg_h_in < 0.55 * ax_h_in:
-            for _ in range(3):
-                cur_x0, cur_x1, cur_y0, cur_y1 = _pad_bounds_to_aspect(
-                    x_min, x_max, y_min, y_max, target_aspect
-                )
-                px_per_in = max(
-                    (cur_x1 - cur_x0) / max(ax_w_in, 1e-3),
-                    (cur_y1 - cur_y0) / max(ax_h_in, 1e-3),
-                )
-                leg_w_px = leg_w_in * px_per_in
-                leg_h_px = leg_h_in * px_per_in
-
-                intruding = [
-                    box
-                    for box in obs_boxes
-                    if box[1] > (cur_x1 - leg_w_px) and box[2] < (cur_y0 + leg_h_px)
-                ]
-                if not intruding:
-                    break
-                top_band_max_x = max(box[1] for box in obs_boxes if box[2] < (cur_y0 + leg_h_px))
-                right_band_min_y = min(box[2] for box in obs_boxes if box[1] > (cur_x1 - leg_w_px))
-                dx_needed = max(0.0, top_band_max_x + leg_w_px + 0.28 * bond_px - cur_x1)
-                dy_needed = max(0.0, cur_y0 - (right_band_min_y - leg_h_px - 0.28 * bond_px))
-                if dx_needed <= 1.35 * dy_needed:
-                    x_max = min(max_x_cap, max(x_max, cur_x1 + dx_needed))
-                else:
-                    y_min = max(min_y_cap, min(y_min, cur_y0 - dy_needed))
 
     x_min, x_max, y_min, y_max = _expand_bounds_for_hydro_labels(
         x_min, x_max, y_min, y_max, hydro_patches, ax_w_in, target_aspect, pad_to_aspect=True
@@ -1176,6 +1320,7 @@ def _draw_circle_diagram(
     _draw_hydrophobic_patches(ax, hydro_patches, hydro_color, arc_zorder=3.5)
 
     pt_per_data = (72.0 * ax_w_in) / span_w
+    badge_texts: list[tuple] = []
     for circ in scene["circles"]:
         prop = circ["property_group"]
         fill_rgb, border_rgb = res_palette.get(prop, PLI_RESIDUE_COLORS["Polar"])
@@ -1184,17 +1329,30 @@ def _draw_circle_diagram(
         circ_fontsize = _compute_circle_label_fontsize(
             circ["label"], 2.0 * r_badge * pt_per_data
         )
-        ax.add_patch(
-            patches.Circle(
-                (cx, cy),
-                radius=r_badge,
-                facecolor=fill_rgb,
-                edgecolor=border_rgb,
-                linewidth=1.55,
-                zorder=6,
+        if circ["is_teardrop"]:
+            ax.add_patch(
+                patches.PathPatch(
+                    _build_teardrop_path((cx, cy), r_badge, circ["tip_angle"]),
+                    facecolor=fill_rgb,
+                    edgecolor=border_rgb,
+                    linewidth=_BADGE_BORDER_LW,
+                    capstyle="round",
+                    joinstyle="round",
+                    zorder=6,
+                )
             )
-        )
-        ax.text(
+        else:
+            ax.add_patch(
+                patches.Circle(
+                    (cx, cy),
+                    radius=r_badge,
+                    facecolor=fill_rgb,
+                    edgecolor=border_rgb,
+                    linewidth=_BADGE_BORDER_LW,
+                    zorder=6,
+                )
+            )
+        text_obj = ax.text(
             cx,
             cy,
             circ["label"],
@@ -1206,6 +1364,7 @@ def _draw_circle_diagram(
             linespacing=1.10,
             zorder=7,
         )
+        badge_texts.append((text_obj, cx, cy, r_badge))
 
     # Group connectors sharing the same (ligand_target, circle_idx) pair for parallel lateral offsets
     pair_groups: dict[tuple[tuple[int, ...], int], list[dict]] = {}
@@ -1237,9 +1396,16 @@ def _draw_circle_diagram(
             p0 = p0_base + lat_offset * perp
             p1 = p1_base + lat_offset * perp
 
-            r_circ = conn["circle_radius"]
-            axial_r = math.sqrt(max(r_circ * r_circ - lat_offset * lat_offset, 0.0))
-            pad1 = axial_r + 0.08 * bond_px
+            circ = scene["circles"][conn["circle_idx"]]
+            boundary_d = _badge_boundary_dist(
+                circ["center"],
+                circ["radius"],
+                circ["is_teardrop"],
+                circ["tip_angle"],
+                p1,
+                -u,
+            )
+            pad1 = boundary_d + 0.08 * bond_px
             pad0 = 0.0 if conn["lig_is_ring"] else conn["lig_pad_px"]
 
             if itype in ("Pi_Stacking", "Cation_Pi") and conn["lig_is_ring"]:
@@ -1327,6 +1493,8 @@ def _draw_circle_diagram(
     ax.set_ylim(y_max, y_min)
     ax.set_aspect("equal", adjustable="box")
     ax.axis("off")
+
+    _fit_badge_labels_in_canvas(fig, ax, badge_texts, pt_per_data, border_lw=_BADGE_BORDER_LW)
 
     if legend_handles:
         _draw_circle_legend(ax=ax, handles=legend_handles)

@@ -147,6 +147,85 @@ def _expand_bounds_for_hydro_labels(
     return float(x_min), float(x_max), float(y_min), float(y_max)
 
 
+def _expand_bounds_for_upper_right_legend(
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    legend_handles: list[Line2D],
+    obs_boxes: list[tuple[float, float, float, float]],
+    ax_w_in: float,
+    ax_h_in: float,
+    margin: float,
+    *,
+    y_down: bool = False,
+) -> tuple[float, float, float, float]:
+    """
+    Expand plot bounds cleanly when an upper-right boxed Matplotlib legend would overlap obstacle
+    boxes ``(bx0, bx1, by0, by1)``. Set ``y_down=True`` for inverted pixel-space y axes.
+    """
+    if not legend_handles or not obs_boxes:
+        return float(x_min), float(x_max), float(y_min), float(y_max)
+
+    n_leg = len(legend_handles)
+    max_chars = max(len(h.get_label()) for h in legend_handles)
+    leg_w_in = 0.72 + 0.065 * max_chars
+    leg_h_in = 0.19 * n_leg + 0.28
+    if leg_w_in >= 0.55 * ax_w_in or leg_h_in >= 0.55 * ax_h_in:
+        return float(x_min), float(x_max), float(y_min), float(y_max)
+
+    target_aspect = ax_w_in / max(ax_h_in, 1e-3)
+    init_x0, init_x1, init_y0, init_y1 = _pad_bounds_to_aspect(
+        x_min, x_max, y_min, y_max, target_aspect
+    )
+    init_span_w = max(init_x1 - init_x0, 1e-6)
+    init_span_h = max(init_y1 - init_y0, 1e-6)
+    max_x_cap = init_x1 + 0.65 * init_span_w
+    y_cap = (init_y0 - 0.65 * init_span_h) if y_down else (init_y1 + 0.65 * init_span_h)
+
+    for _ in range(3):
+        cur_x0, cur_x1, cur_y0, cur_y1 = _pad_bounds_to_aspect(
+            x_min, x_max, y_min, y_max, target_aspect
+        )
+        units_per_in = max(
+            (cur_x1 - cur_x0) / max(ax_w_in, 1e-3),
+            (cur_y1 - cur_y0) / max(ax_h_in, 1e-3),
+        )
+        leg_w = leg_w_in * units_per_in
+        leg_h = leg_h_in * units_per_in
+
+        if y_down:
+            intruding = [b for b in obs_boxes if b[1] > (cur_x1 - leg_w) and b[2] < (cur_y0 + leg_h)]
+        else:
+            intruding = [b for b in obs_boxes if b[1] > (cur_x1 - leg_w) and b[3] > (cur_y1 - leg_h)]
+        if not intruding:
+            break
+
+        if y_down:
+            top_band_max_x = max(b[1] for b in obs_boxes if b[2] < (cur_y0 + leg_h))
+            right_band_edge = min(b[2] for b in obs_boxes if b[1] > (cur_x1 - leg_w))
+            dy_needed = max(0.0, cur_y0 - (right_band_edge - leg_h - margin))
+            can_y = y_min > y_cap + 1e-9
+        else:
+            top_band_max_x = max(b[1] for b in obs_boxes if b[3] > (cur_y1 - leg_h))
+            right_band_edge = max(b[3] for b in obs_boxes if b[1] > (cur_x1 - leg_w))
+            dy_needed = max(0.0, right_band_edge + leg_h + margin - cur_y1)
+            can_y = y_max < y_cap - 1e-9
+
+        dx_needed = max(0.0, top_band_max_x + leg_w + margin - cur_x1)
+        can_x = x_max < max_x_cap - 1e-9
+        if not can_x and not can_y:
+            break
+        if can_x and (not can_y or dx_needed <= 1.35 * dy_needed):
+            x_max = min(max_x_cap, max(x_max, cur_x1 + dx_needed))
+        elif y_down:
+            y_min = max(y_cap, min(y_min, cur_y0 - dy_needed))
+        else:
+            y_max = min(y_cap, max(y_max, cur_y1 + dy_needed))
+
+    return float(x_min), float(x_max), float(y_min), float(y_max)
+
+
 def _compute_rdkit_render_scale(
     canvas_w: int,
     canvas_h: int,
