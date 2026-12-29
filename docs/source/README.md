@@ -78,6 +78,30 @@ Similarity map of molecules. All molecules were compared to Serotonin. More info
 at the <a href="https://www.rdkit.org/docs/source/rdkit.Chem.Draw.SimilarityMaps.html">RDKit documentation</a>.
 ```
 
+### Protein-Ligand Interaction Diagrams
+
+Non-covalent protein–ligand interactions (H-bonds, salt bridges, π–π stacking, hydrophobic contacts, and more) can be
+visualized as 2D diagrams in three styles (`structures`, `circles`, and `teardrops`) using `PLI.draw()`, or rendered
+as a 2.5D binding-site pose figure (for one or multiple overlaid ligands) using `PLI.draw_pose()`.
+
+```{list-table}
+:widths: 50 50
+:align: center
+
+* - ![Structures](img/pli_structures.png)
+
+    **Structures** — `PLI.draw(style="structures")`
+  - ![Circles](img/pli_circles.png)
+
+    **Circles** — `PLI.draw(style="circles")`
+* - ![Teardrops](img/pli_teardrops.png)
+
+    **Teardrops** — `PLI.draw(style="teardrops")`
+  - ![Pose](img/pli_pose.png)
+
+    **Pose** — `PLI.draw_pose()`
+```
+
 ### Volumetric 3D Cliffs
 
 Volumetric 3D Cliffs can also be rendered. Unlike the examples above, the volumetric cliffs take into account the
